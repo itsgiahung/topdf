@@ -1,0 +1,126 @@
+package topdf
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/itsgiahung/OpenCAPT/internal/docxpdf"
+)
+
+func zipped(parts ...string) []byte {
+	var out bytes.Buffer
+	z := zip.NewWriter(&out)
+	for i := 0; i < len(parts); i += 2 {
+		w, _ := z.Create(parts[i])
+		_, _ = w.Write([]byte(parts[i+1]))
+	}
+	_ = z.Close()
+	return out.Bytes()
+}
+
+// Every kind is found from its content alone.
+func TestKinds(t *testing.T) {
+	office := `xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"`
+	open := func(kind, body string) []byte {
+		return zipped("mimetype", "application/vnd.oasis.opendocument."+kind,
+			"content.xml", `<office:document-content `+office+`><office:body>`+body+`</office:body></office:document-content>`)
+	}
+	files := map[string][]byte{
+		"rtf": []byte(`{\rtf1 xin ch\u224?o}`),
+		"odt": open("text", `<office:text><text:p>xin chào</text:p></office:text>`),
+		"ods": open("spreadsheet", `<office:spreadsheet><table:table table:name="A"><table:table-row><table:table-cell office:value-type="string"><text:p>xin</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>`),
+		"odp": open("presentation", `<office:presentation><draw:page draw:name="1"/></office:presentation>`),
+	}
+	for _, name := range []string{"don-xin-phep.doc", "don-xin-phep.docx", "bang-diem.xlsx", "thuyet-trinh.pptx"} {
+		data, err := os.ReadFile("../internal/office/testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = data
+	}
+	for name, file := range files {
+		if pdf, err := Convert(context.Background(), file); err != nil || !bytes.HasPrefix(pdf, []byte("%PDF-")) {
+			t.Errorf("%s: %v, %.10q", name, err, pdf)
+		}
+	}
+}
+
+// A template that only names an old font is not taken for old text.
+func TestOldVietnamese(t *testing.T) {
+	for text, want := range map[string]bool{`Tr\'ad\'eang h\'e4c`: true, `Tr\u432?\u7901?ng h\u7885?c`: false, "abc": false} {
+		file := []byte(`{\rtf1\ansi{\fonttbl{\f0 .VnTime;}}\f0 ` + text + `}`)
+		if got := OldVietnamese(context.Background(), file); got != want {
+			t.Errorf("%s: %v", text, got)
+		}
+	}
+	if OldVietnamese(context.Background(), []byte(`{\rtf1\ansi{\fonttbl{\f0 Arial;}}\f0 caf\'e9}`)) {
+		t.Error("French taken for old Vietnamese")
+	}
+}
+
+func TestRefused(t *testing.T) {
+	for name, file := range map[string][]byte{
+		"nothing": nil, "text": []byte("just text"), "a PDF": []byte("%PDF-1.4"), "another zip": zipped("a.txt", "a"),
+	} {
+		if _, err := Convert(context.Background(), file); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, file := range map[string][]byte{
+		"cut short": []byte("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"), "empty document": zipped("[Content_Types].xml", "", "word/document.xml", "<"),
+	} {
+		if _, err := Convert(context.Background(), file); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Convert(ctx, []byte(`{\rtf1 a}`)); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+}
+
+// Two documents that make one PDF keep their pages, texts and order.
+func TestParts(t *testing.T) {
+	var docs [][]byte
+	for _, text := range []string{`one(1 0 R)\page two`, `three`} {
+		docx, err := toDocx(context.Background(), []byte(`{\rtf1 `+text+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs = append(docs, docx...)
+	}
+	pdf, err := docxpdf.Convert(context.Background(), docs...)
+	if err != nil || !bytes.Contains(pdf, []byte("/Type /Pages /Count 3 ")) {
+		t.Fatalf("%v, %d bytes", err, len(pdf))
+	}
+	table := pdf[bytes.LastIndex(pdf, []byte("\nxref\n"))+1:]
+	for n, row := range bytes.Split(table, []byte("\n"))[3:] {
+		if bytes.HasPrefix(row, []byte("trailer")) {
+			break
+		}
+		offset, _ := strconv.Atoi(string(row[:10]))
+		if want := fmt.Sprintf("%d 0 obj\n", n+1); !bytes.HasPrefix(pdf[offset:], []byte(want)) {
+			t.Fatalf("object %d is not at %d", n+1, offset)
+		}
+	}
+}
+
+func TestCancelled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	file, err := os.ReadFile("../internal/office/testdata/don-xin-phep.doc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Convert(ctx, file); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("got %v", err)
+	}
+}
