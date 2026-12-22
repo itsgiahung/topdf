@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,10 +117,7 @@ func TestParts(t *testing.T) {
 func TestCancelled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	file, err := os.ReadFile("../internal/office/testdata/don-xin-phep.doc")
-	if err != nil {
-		t.Fatal(err)
-	}
+	file := []byte(`{\rtf1 ` + strings.Repeat(`a few words\par `, 20000) + `}`) // takes about a second
 	if _, err := Convert(ctx, file); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("got %v", err)
 	}
