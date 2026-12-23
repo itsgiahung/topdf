@@ -364,3 +364,14 @@ func TestWalkDepthExactly(t *testing.T) {
 		t.Errorf("visited %d records, want 13", count)
 	}
 }
+
+// An arc without numbers of its own is the upper right quarter of an ellipse.
+func TestArc(t *testing.T) {
+	p := Arc(nil, nil)
+	if last := p.Steps[len(p.Steps)-1].Pts[2]; p.Steps[0].Pts[0] != [2]int{0, 0} || last != [2]int{21600, 21600} {
+		t.Errorf("from %v to %v", p.Steps[0].Pts[0], last)
+	}
+	if p := Arc(map[int]int{322: 0}, nil); p != nil {
+		t.Error("an arc without a width")
+	}
+}

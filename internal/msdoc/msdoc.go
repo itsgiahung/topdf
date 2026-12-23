@@ -2,8 +2,8 @@
 // .docx, following Microsoft's published [MS-DOC] and [MS-ODRAW] descriptions.
 //
 // It keeps text, fonts, paragraphs, styles, lists, tables, sections, headers,
-// footers, footnotes, pictures and text boxes. It leaves out drawn shapes,
-// charts and other embedded objects except their preview, and PICT pictures.
+// footers, footnotes, pictures, text boxes and drawn shapes. Charts and other
+// embedded objects come as their preview; PICT pictures are left out.
 package msdoc
 
 import (

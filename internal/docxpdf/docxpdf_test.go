@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -288,10 +290,15 @@ func TestUnderlinedSpaces(t *testing.T) {
 	}
 }
 
-// drawn gives what the pages of a body of w: elements draw, unpacked.
+// drawn gives what the pages of a body of w: elements draw, and the letters of
+// their fonts, unpacked.
 func drawn(t *testing.T, body string) string {
 	t.Helper()
-	var d ooxml.Docx
+	return drawnDocx(t, &ooxml.Docx{}, body)
+}
+
+func drawnDocx(t *testing.T, d *ooxml.Docx, body string) string {
+	t.Helper()
 	d.Body.WriteString(body)
 	data, err := d.Bytes(nil)
 	if err == nil {
@@ -302,11 +309,12 @@ func drawn(t *testing.T, body string) string {
 	}
 	var out strings.Builder
 	for _, part := range bytes.Split(data, []byte("stream\n"))[1:] {
+		text, _, _ := bytes.Cut(part, []byte("endstream"))
 		if z, err := zlib.NewReader(bytes.NewReader(part)); err == nil {
-			text, _ := io.ReadAll(z)
-			if bytes.Contains(text, []byte("BT\n")) {
-				out.Write(text)
-			}
+			text, _ = io.ReadAll(z)
+		}
+		if bytes.Contains(text, []byte("BT\n")) || bytes.Contains(text, []byte("beginbf")) {
+			out.Write(text)
 		}
 	}
 	return out.String()
@@ -348,5 +356,130 @@ func TestLongEndnotes(t *testing.T) {
 	want := pages(lines, "")
 	if n := pages(`<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p>`, `<w:endnote w:id="1">`+lines+`</w:endnote>`); want < 2 || n != want {
 		t.Errorf("120 lines take %d pages in an endnote, %d in the text", n, want)
+	}
+}
+
+// hMerge is the older way to say gridSpan.
+func TestMergedAcross(t *testing.T) {
+	table := func(cells string) string {
+		return `<w:tbl><w:tblGrid><w:gridCol w:w="500"/><w:gridCol w:w="3000"/><w:gridCol w:w="900"/></w:tblGrid><w:tr>` + cells + `</w:tr></w:tbl><w:p/>`
+	}
+	cell := func(merge, text string) string {
+		return `<w:tc><w:tcPr>` + merge + `</w:tcPr><w:p><w:r><w:t>` + text + `</w:t></w:r></w:p></w:tc>`
+	}
+	const long = "một câu dài hơn cột đầu"
+	old := drawn(t, table(cell(`<w:tcW w:w="500" w:type="dxa"/><w:hMerge w:val="restart"/>`, long)+cell(`<w:tcW w:w="3000" w:type="dxa"/><w:hMerge/>`, "")+cell(`<w:tcW w:w="900" w:type="dxa"/>`, "cuối")))
+	if want := drawn(t, table(cell(`<w:tcW w:w="3500" w:type="dxa"/><w:gridSpan w:val="2"/>`, long)+cell(`<w:tcW w:w="900" w:type="dxa"/>`, "cuối"))); old != want {
+		t.Errorf("hMerge draws\n%s\ngridSpan draws\n%s", old, want)
+	}
+}
+
+// A row that holds only hidden paragraphs is left out, and with it its lines.
+func TestHiddenRow(t *testing.T) {
+	const hidden = `<w:rPr><w:vanish/></w:rPr>`
+	table := `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid><w:tr><w:tc><w:p><w:pPr>` +
+		hidden + `</w:pPr><w:r>` + hidden + `<w:t>ẩn</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	const text = `<w:p><w:r><w:t>hiện</w:t></w:r></w:p>`
+	if got, want := drawn(t, table+text), drawn(t, text); got != want {
+		t.Errorf("draws\n%s\nwithout the table\n%s", got, want)
+	}
+}
+
+// wmf makes a picture of MathType: it goes on writing where it stands.
+func wmf(records ...[]byte) []byte {
+	le := binary.LittleEndian
+	head := []byte{1, 0, 9, 0, 0, 3, 0, 0, 0, 0, 4, 0, 100, 0, 0, 0, 0, 0}
+	out := append([]byte{0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0, 0, 0, 0xE8, 3, 0xE8, 3, 0xE8, 3, 0, 0, 0, 0, 0, 0}, head...)
+	records = append([][]byte{wmfRecord(0x20B, 0, 0), wmfRecord(0x20C, 1000, 1000), wmfRecord(0x12E, 25)}, append(records, wmfRecord(0))...)
+	for _, r := range records {
+		out = append(out, r...)
+	}
+	sum := uint16(0)
+	for i := 0; i < 20; i += 2 {
+		sum ^= le.Uint16(out[i:])
+	}
+	le.PutUint16(out[20:], sum)
+	return out
+}
+
+func wmfRecord(kind uint16, words ...uint16) []byte {
+	le := binary.LittleEndian
+	out := le.AppendUint16(le.AppendUint32(nil, uint32(3+len(words))), kind)
+	for _, w := range words {
+		out = le.AppendUint16(out, w)
+	}
+	return out
+}
+
+func wmfFont(name string) []byte {
+	words := []uint16{0xFF38, 0, 0, 0, 400, 0, 0x200, 0, 0} // 200 high, characters of a sign font
+	for b := append([]byte(name), 0, 0); len(b) >= 2; b = b[2:] {
+		words = append(words, uint16(b[0])|uint16(b[1])<<8)
+	}
+	return wmfRecord(0x2FB, words...)
+}
+
+// The letters of a formula stand where the pen is, not in the corner, and signs
+// of Symbol do not come out as letters.
+func TestFormulaPicture(t *testing.T) {
+	letter := func(c byte) []byte { return wmfRecord(0xA32, 0, 0, 1, 0, uint16(c)) }
+	draw := func(records ...[]byte) string {
+		var d ooxml.Docx
+		id := d.Picture("", wmf(records...))
+		if id == "" {
+			t.Fatal("not taken for a picture")
+		}
+		return drawnDocx(t, &d, `<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="1270000"/><wp:docPr id="1" name=""/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name=""/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="`+
+			id+`"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`)
+	}
+	moved := func(font string, c byte) string {
+		return draw(wmfFont(font), wmfRecord(0x12D, 0), wmfRecord(0x214, 500, 300), letter(c))
+	}
+	here := draw(wmfFont("Times New Roman"), wmfRecord(0x12D, 0), wmfRecord(0x214, 500, 600), letter('x'))
+	if there := moved("Times New Roman", 'x'); there == here || !strings.Contains(there, "0.2952756 ") {
+		t.Errorf("a letter does not follow the pen:\n%s", there)
+	}
+	// Twice as high and asked to be as wide as before: a tall narrow bracket.
+	tall := wmfFont("Symbol")
+	tall[6], tall[7], tall[8] = 0x70, 0xFE, 118 // 400 high, 118 wide on average
+	if got := draw(tall, wmfRecord(0x12D, 0), wmfRecord(0x214, 500, 300), letter(')')); !strings.Contains(got, "0.1965") && !strings.Contains(got, "0.1966") {
+		t.Errorf("a bracket is not kept narrow:\n%s", got[strings.LastIndex(got, "BT"):])
+	}
+	for sign, got := range map[string]string{"<2208>": moved("Symbol", 0xCE), "<211D>": moved("Euclid Extra", 0xA1)} {
+		if !strings.Contains(strings.ToUpper(got), sign) {
+			t.Errorf("no sign %s in\n%s", sign, got)
+		}
+	}
+}
+
+// Text with a tab keeps clear of a picture on its right on every line, also of
+// one that starts a little below the top of the paragraph.
+func TestTabBesidePicture(t *testing.T) {
+	baselines := func(offset string) int {
+		var d ooxml.Docx
+		id := d.Picture("", wmf(wmfRecord(0x214, 0, 0), wmfRecord(0x213, 1000, 1000)))
+		page := drawnDocx(t, &d, `<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>`+offset+
+			`</wp:posOffset></wp:positionV><wp:extent cx="2700000" cy="2700000"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name=""/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name=""/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="`+
+			id+`"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2700000" cy="2700000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>1.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>`+
+			strings.Repeat("một câu dài ", 40)+`</w:t></w:r></w:p>`)
+		lines := map[string]bool{}
+		for _, m := range regexp.MustCompile(` ([\d.]+) T[dm]\n`).FindAllStringSubmatch(page, -1) {
+			lines[m[1]] = true
+		}
+		return len(lines)
+	}
+	if low, top := baselines("31750"), baselines("0"); low != top || top < 5 {
+		t.Errorf("%d lines beside a picture a little lower, %d beside one at the top", low, top)
+	}
+}
+
+// A drawing of a hidden run is hidden, whether it floats or stands in the line.
+func TestHiddenDrawing(t *testing.T) {
+	const shape = `<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="900000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>`
+	page := func(look string) string {
+		return drawn(t, `<w:p><w:r><w:t>chữ</w:t></w:r><w:r>`+look+`<w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="900000" cy="900000"/><wp:wrapNone/><wp:docPr id="1" name=""/>`+shape+`</wp:anchor></w:drawing></w:r></w:p>`)
+	}
+	if plain := drawn(t, `<w:p><w:r><w:t>chữ</w:t></w:r></w:p>`); page(`<w:rPr><w:vanish/></w:rPr>`) != plain || page("") == plain {
+		t.Error("a hidden drawing shows, or one that is not hidden does not")
 	}
 }

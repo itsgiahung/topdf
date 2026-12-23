@@ -17,6 +17,9 @@ output folder it prints:
 words, place and look are means over the files, and a file that was not
 converted counts as 0. Every page is read for words, the first 5 for look.
 References that cannot be opened are left out. With -v each file is listed, the worst first.
+
+-f leaves out files of which no output folder has half of the words: with pairs
+found on the web, the PDF is then nearly always of another version.
 """
 import difflib
 import html
@@ -85,14 +88,17 @@ def score(reference, output):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "-v"]
+    args = [a for a in sys.argv[1:] if a not in ("-v", "-f")]
     if len(args) < 2:
         sys.exit(__doc__)
     names = sorted(n for n in os.listdir(args[0]) if n.endswith(".pdf") and words(f"{args[0]}/{n}")[1])
+    with ThreadPoolExecutor(4) as pool:
+        scores = [list(pool.map(lambda n: score(f"{args[0]}/{n}", f"{folder}/{n}"), names)) for folder in args[1:]]
+    if "-f" in sys.argv:
+        keep = [any(s and s[1] >= .5 for s in of) for of in zip(*scores)]
+        names, *scores = [[x for x, k in zip(column, keep) if k] for column in (names, *scores)]
     print(f"{len(names)} files\n{'':24}  made  pages   words   place     95%   look")
-    for folder in args[1:]:
-        with ThreadPoolExecutor(4) as pool:
-            all_ = list(pool.map(lambda n: score(f"{args[0]}/{n}", f"{folder}/{n}"), names))
+    for folder, all_ in zip(args[1:], scores):
         r = [s or (False, 0, 0, 0) for s in all_]
         mean = lambda i: 100 * sum(s[i] for s in r) / len(r)
         print(f"{os.path.basename(folder.rstrip('/')):24} {len(r) - all_.count(None):5} {mean(0):5.1f}% {mean(1):6.1f}% {mean(2):6.1f}%"

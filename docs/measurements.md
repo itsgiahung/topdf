@@ -1,6 +1,6 @@
 # How good is it?
 
-Measured on 23 December 2026 with topdf at commit 3448c72, office2pdf 0.12.1 and LibreOffice 26.8.3, on one Linux desktop with the same fonts for all. Each program ran with its default settings.
+Measured on 23 December 2026 with office2pdf 0.12.1 and LibreOffice 26.8.3, on one Linux desktop with the same fonts for all. Each program ran with its default settings.
 
 What the columns mean:
 
@@ -13,6 +13,54 @@ What the columns mean:
 Left out: 1 Word file whose reference PDF is damaged, and 17 sheets and slides for which we have no LibreOffice PDF.
 
 Words, place and look are means over the files; a file that was not converted counts as 0.
+
+## Files from the web, against PDFs made by Office
+
+The fairest test here: files that topdf had not been developed with, each with a PDF that Word, Excel or PowerPoint wrote (the PDF says so itself). Most come from reports in LibreOffice's public bug tracker, listed in [samples-web.tsv](samples-web.tsv), so they are harder than everyday files, above all for LibreOffice. The rest lay beside their PDF in public GitHub repositories. Pairs of which no program finds half of the words were left out (`compare.py -f`): there the PDF belongs to another version of the file.
+
+| Files | | Converted | Pages | Words | Place | 95% | Look |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 70 `.docx` | **topdf** | 69 | 87.1% | 92.4% | 69.7% | 48.6% | 0.663 |
+| | LibreOffice | 69 | 75.7% | 88.3% | 55.2% | 24.3% | 0.542 |
+| | office2pdf | 68 | 67.1% | 84.3% | 27.9% | 10.0% | 0.297 |
+| 62 `.pptx` | **topdf** | 62 | 98.4% | 88.4% | 63.9% | 46.8% | 0.602 |
+| | LibreOffice | 62 | 98.4% | 88.4% | 69.1% | 51.6% | 0.725 |
+| | office2pdf | 62 | 98.4% | 89.8% | 65.2% | 48.4% | 0.621 |
+| 22 `.doc` | **topdf** | 22 | 90.9% | 90.1% | 62.0% | 59.1% | 0.513 |
+| | LibreOffice | 22 | 63.6% | 85.6% | 38.2% | 4.5% | 0.423 |
+| 10 `.xlsx` | **topdf** | 10 | 90.0% | 77.8% | 51.7% | 30.0% | 0.387 |
+| | LibreOffice | 10 | 80.0% | 88.6% | 45.3% | 30.0% | 0.298 |
+| | office2pdf | 9 | 80.0% | 59.2% | 21.6% | 0.0% | 0.281 |
+| 5 `.ppt` | **topdf** | 5 | 100% | 84.9% | 72.5% | 60.0% | 0.571 |
+| | LibreOffice | 5 | 100% | 87.3% | 85.2% | 60.0% | 0.801 |
+| 3 `.xls` | **topdf** | 3 | 0% | 64.2% | 13.6% | 0% | 0.265 |
+| | LibreOffice | 3 | 33.3% | 79.9% | 34.5% | 0% | 0.281 |
+
+- topdf is ahead with Word files and behind LibreOffice with slides. Of the sheets and old slides there are too few to say much.
+- These files showed two faults that are now repaired, and the numbers are from after that: padding of single cells in `.doc`, and cells merged with `hMerge` in `.docx`. Before, "place" was 10.2% for `.doc` and 68.3% for `.docx`. 12 of the 22 `.doc` files come from one publisher and had the first fault, so that row flatters topdf.
+- Still wrong in these files: right-to-left text in `.doc`, several line charts in `.xls`, handwriting (ink) in slides, some EMF drawings with far too thick lines, and Word files with another Word file packed inside, which are refused.
+
+## Vietnamese exam papers, by eye
+
+Ten papers of the school-leaving exam from the web, 138 pages: mathematics 2022 (four `.doc`, with solutions) and 2027 (two `.docx`), chemistry 2023 (one `.doc`, three `.docx`). They are full of MathType formulas, graphs and drawings. There is no PDF from Word to compare with, so every page was read by eye once, next to LibreOffice's where something looked odd. After the repairs the places of the faults were looked at again, not every page.
+
+They showed faults that no score had shown, now repaired:
+
+- MathType formulas lost nearly all their letters. Letters, tall brackets, arrows and hats over letters, and signs such as ∈ and ℝ now stand in place, without MathType's fonts.
+- `.doc`: graphs and drawings made with Word's own tools were missing; so were symbols put in from Wingdings, columns of different widths, the space between paragraphs of different styles, and the indent that a numbered list sets.
+- Text with a tab ran over a picture on its right.
+- Hidden drawings were printed, and table rows with only hidden text left an empty grid.
+- Circles in EMF drawings were missing.
+
+Still wrong:
+
+- Three of the five `.doc` papers come out one page shorter than the number of pages Word stored in the file (25 for 26, 23 for 24, 14 for 15); the other two match. Lines with formulas are a little lower than LibreOffice's; which of the two is right needs a PDF from Word.
+- Tables with space between their cells are drawn with single lines.
+- Two ornaments of Wingdings (0x96, 0x97) come out as small squares.
+
+A `.docx` of 14 pages in English and Vietnamese, with lists and tables, has the same letters and the same page breaks as with LibreOffice.
+
+These papers belong to others and are not in this repository.
 
 ## Word files, against PDFs made by Microsoft Word
 
@@ -34,13 +82,13 @@ Words, place and look are means over the files; a file that was not converted co
 
 ## Other files, against LibreOffice
 
-We have no PDFs from Excel or PowerPoint, so these numbers say how close a program is to LibreOffice, not to Office. LibreOffice has no row because it is the reference.
+For these files we have no PDFs from Office, so the numbers say how close a program is to LibreOffice, not to Office. LibreOffice has no row because it is the reference.
 
 | Files | | Converted | Pages | Words | Place | 95% | Look |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 114 `.xlsx`, public test files | **topdf** | 114 | 87.7% | 85.9% | 69.2% | 56.1% | 0.635 |
 | | office2pdf | 113 | 80.7% | 79.0% | 38.6% | 25.4% | 0.375 |
-| 85 `.pptx`, public test files | **topdf** | 85 | 100% | 91.7% | 67.9% | 42.4% | 0.732 |
+| 85 `.pptx`, public test files | **topdf** | 85 | 100% | 92.8% | 69.1% | 43.5% | 0.742 |
 | | office2pdf | 85 | 100% | 90.9% | 68.4% | 43.5% | 0.730 |
 | 30 Vietnamese forms and reports, `.docx` and `.xlsx` | **topdf** | 30 | 96.7% | 95.8% | 90.6% | 86.7% | 0.801 |
 | | office2pdf | 18 | 56.7% | 50.8% | 38.7% | 20.0% | 0.358 |
@@ -49,7 +97,7 @@ We have no PDFs from Excel or PowerPoint, so these numbers say how close a progr
 
 On slides the two are equal. The 12 Vietnamese files that office2pdf refuses all stop with the same message ("Failed to parse float") and look like the work of one program, so they are one fault, not twelve.
 
-`.doc`, `.xls`, `.ppt`, `.odt`, `.ods`, `.odp` and `.rtf` have tests, but no table like this yet.
+`.odt`, `.ods`, `.odp` and `.rtf` have tests, but no table like this yet.
 
 ## Time and memory
 
@@ -62,6 +110,19 @@ The 120 Word files above, a new process for each file, three at a time:
 | LibreOffice | 1.54 s | 2.8 s | 227 MB | 434 MB |
 
 The very first file after installing takes topdf about a second longer. LibreOffice can also convert many files in one process, which is faster than this.
+
+### At rest and at work
+
+That is the memory of a program that starts, converts one file and ends: afterwards it uses nothing. A program that keeps running with the Go package inside, such as a server, looks like this (the three files of [samples](samples), one after the other):
+
+| | Its own memory |
+| --- | --- |
+| Started, nothing converted yet | 1 MB |
+| While it converts, highest | 57 to 63 MB |
+| At rest after that | 48 to 50 MB |
+| At rest after `debug.FreeOSMemory()` | 34 MB |
+
+Add 6 to 17 MB of the program file that the system keeps in memory and can drop at any time. At rest it uses no processor time. What stays is the engine, ready for the next file: the first took 0.17 s, the later ones 0.01 to 0.02 s. A program that converts rarely can run the `topdf` program instead and keep nothing.
 
 ## Which one should I use?
 

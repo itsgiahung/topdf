@@ -171,7 +171,7 @@ func installed(docx []byte) (out [][]byte) {
 
 // standIns are the fonts docxide-pdf turns to for letters and signs that the
 // document's own font lacks, such as the ticked box.
-var standIns = []string{"segoe ui symbol", "noto sans symbols 2", "dejavu sans", "noto sans symbols", "noto sans cjk sc", "noto sans cjk jp", "microsoft yahei", "simsun", "ms gothic", "malgun gothic", "noto serif cjk sc"}
+var standIns = []string{"segoe ui symbol", "noto sans symbols 2", "dejavu sans", "noto sans symbols", "noto sans math", "noto sans cjk sc", "noto sans cjk jp", "microsoft yahei", "simsun", "ms gothic", "malgun gothic", "noto serif cjk sc"}
 
 // symbolFonts is how many of them, all small, are asked for the signs of a
 // missing Wingdings; the ones after are for Chinese.
@@ -180,6 +180,9 @@ const symbolFonts = 4
 // signs are what docxide-pdf turns the codes of such a font into.
 const signs = "□▪▫■●○◉◊★☎☑☒☹☺✂✆✉✍✌☜☝☞☟☠✈☼❄✏✓✔✗✞✡☯✦✪✰✴✵✶✹❀✿❍❑❒❖❝❞➢➲⌘⌛⌨⌫⌦①②③④⑤⑥⑦⑧⑨⑩⓪⓿❶❷❸❹❺❻❼❽❾❿" +
 	"←↑→↓↔↖↗↘↙↵⇐⇑⇒⇓⇔⇦⇧⇨⇩▭▲△▶▷▼▽◀◁◆◇◎∀∂∃∅∇∈∉∋∏∑−∗√∝∞∠∧∨∩∪∫∴≅≈≠≡≤≥⊂⊃⊄⊆⊇⊕⊗⊥⋅⌠⌡ℑ℘ℜℵ′″♠♣♥♦"
+
+// formulaSigns are those of MathType's formulas, which are pictures.
+const formulaSigns = "∈∉∅∪∩⊂⊃⇒⇔⊥∥∠∀∃∧∨∇⋅⋯ℝℤℕℚℂ"
 
 // mathFonts can build fractions and roots; docxide-pdf takes the first it gets.
 var mathFonts = []string{"cambria math", "stix two math", "noto sans math", "latin modern math"}
@@ -239,7 +242,8 @@ func asks(docx []byte) (names []string, left, rare map[rune]bool, math, vietname
 	var eastern []string // LibreOffice names one, of 20 MB, in every document
 	wide := false
 	for _, f := range z.File {
-		if !strings.HasPrefix(f.Name, "word/") || !strings.HasSuffix(f.Name, ".xml") || budget <= 0 {
+		formula := strings.HasSuffix(f.Name, ".wmf")
+		if !strings.HasPrefix(f.Name, "word/") || !formula && !strings.HasSuffix(f.Name, ".xml") || budget <= 0 {
 			continue
 		}
 		r, err := f.Open()
@@ -249,6 +253,19 @@ func asks(docx []byte) (names []string, left, rare map[rune]bool, math, vietname
 		text, _ := io.ReadAll(io.LimitReader(r, budget))
 		r.Close()
 		budget -= int64(len(text))
+		if formula {
+			if signsIn := bytes.Contains(text, []byte("Symbol\x00")) || bytes.Contains(text, []byte(" Extra\x00")); signsIn && !left['∈'] {
+				for _, c := range formulaSigns {
+					left[c] = true
+				}
+				for _, name := range []string{"symbol", "mt extra", "euclid symbol", "euclid extra", "euclid math one", "times new roman"} {
+					if !slices.Contains(names, name) {
+						names = append(names, name)
+					}
+				}
+			}
+			continue
+		}
 		math = math || bytes.Contains(text, []byte("<m:oMath"))
 		codes := bytes.Contains(text, []byte(`w:char="F0`)) || bytes.Contains(text, []byte(`w:char="f0`))
 		body := bytes.Contains(text, []byte("<w:body"))

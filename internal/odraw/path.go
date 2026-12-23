@@ -142,6 +142,47 @@ func Freeform(properties map[int]int, complex map[int][]byte) *Path {
 	return finishPath(commands, properties, ps)
 }
 
+// Arc is the curve of an arc: a quarter round, or the part between two points of
+// the ellipse in the box that its first two points give.
+func Arc(properties map[int]int, complex map[int][]byte) *Path {
+	side := func(id, normal int) int {
+		if v, ok := properties[id]; ok {
+			return v
+		}
+		return normal
+	}
+	left, top, right, bottom := side(320, 0), side(321, 0), side(322, 21600), side(323, 21600)
+	ps := points(complex[325])
+	if len(ps) < 4 {
+		ps = [][2]int{{-21600, 0}, {21600, 43200}, {0, 0}, {21600, 21600}}
+	}
+	middle := func(axis int) float64 { return (float64(ps[0][axis]) + float64(ps[1][axis])) / 2 }
+	half := func(axis int) float64 { return math.Abs(float64(ps[1][axis])-float64(ps[0][axis])) / 2 }
+	cx, cy, rx, ry := middle(0), middle(1), half(0), half(1)
+	if rx < 1 || ry < 1 || right <= left || bottom <= top {
+		return nil
+	}
+	angle := func(p [2]int) float64 { return math.Atan2((float64(p[1])-cy)/ry, (float64(p[0])-cx)/rx) }
+	from := angle(ps[2])
+	sweep := math.Mod(angle(ps[3])-from+4*math.Pi, 2*math.Pi)
+	if sweep == 0 {
+		sweep = 2 * math.Pi
+	}
+	at := func(a, k, turn float64) [2]int { // on the ellipse, and k along its tangent
+		x, y := math.Cos(a)-turn*k*math.Sin(a), math.Sin(a)+turn*k*math.Cos(a)
+		return [2]int{int(cx+rx*x) - left, int(cy+ry*y) - top}
+	}
+	const pieces = 4
+	step := sweep / pieces
+	k := 4.0 / 3 * math.Tan(step/4)
+	path := &Path{Steps: []Step{{Op: 'M', Pts: [3][2]int{at(from, 0, 0)}}}, Width: right - left, Height: bottom - top}
+	for i := range pieces {
+		a := from + float64(i)*step
+		path.Steps = append(path.Steps, Step{Op: 'C', Pts: [3][2]int{at(a, k, 1), at(a+step, k, -1), at(a+step, 0, 0)}})
+	}
+	return path
+}
+
 // finishPath keeps a path whole even when its steps are missing.
 func finishPath(commands []Step, properties map[int]int, ps [][2]int) *Path {
 	if len(commands) < 2 {

@@ -76,6 +76,32 @@ type shape struct {
 	// Where the position is counted from and how the shape is aligned there,
 	// which overrule the anchor: across and down, each plus 1, 0 when unsaid.
 	relH, relV, alignH, alignV int
+
+	path        *odraw.Path // an outline of its own
+	width, dash int         // of the line
+	ends        [2]int      // the kinds of its arrow heads
+	turn, flags int         // in 60000ths of a degree; 0x40 and 0x80 flip it
+	// Only in a group: its place there, and the shapes and units of a group.
+	place, units [4]int
+	parts        []part
+}
+
+// part is one shape of a group.
+type part struct {
+	id    int
+	shape shape
+}
+
+func corners(b []byte) [4]int {
+	return [4]int{cfb.I32(b, 0), cfb.I32(b, 4), cfb.I32(b, 8), cfb.I32(b, 12)}
+}
+
+func properties(r odraw.Record) map[int]int {
+	out := map[int]int{}
+	for i := range min(r.Instance, len(r.Body)/6) {
+		out[cfb.U16(r.Body, i*6)&0x3FFF] = cfb.I32(r.Body, i*6+2)
+	}
+	return out
 }
 
 // shapes reads the floating drawings, by number, and the pictures they use.
@@ -92,24 +118,38 @@ func (d *doc) shapes() (map[int]shape, []odraw.Record) {
 			store = odraw.Records(r.Body)
 		}
 	}
-	read := func(r odraw.Record) {
-		if r.Kind != 0xF004 {
-			return
-		}
+	read := func(r odraw.Record) (int, shape) {
 		s := shape{line: "000000", fill: "FFFFFF", order: len(found) + 1}
 		id, clear := 0, false
 		for _, part := range odraw.Records(r.Body) {
 			switch part.Kind {
+			case 0xF009:
+				s.units = corners(part.Body)
 			case 0xF00A:
-				id, s.kind = cfb.U32(part.Body, 0), part.Instance
+				id, s.kind, s.flags = cfb.U32(part.Body, 0), part.Instance, cfb.U32(part.Body, 4)
+			case 0xF00F:
+				s.place = corners(part.Body)
 			case 0xF00D:
 				s.hasText = true
 			case 0xF00B, 0xF121, 0xF122: // the options and the two further tables of them
+				if long := odraw.Complex(part); s.kind == 19 {
+					s.path = odraw.Arc(properties(part), long)
+				} else if s.path == nil && odraw.HasPath(s.kind, long) {
+					s.path = odraw.Freeform(properties(part), long)
+				}
 				for i := range min(part.Instance, len(part.Body)/6) {
 					value := cfb.U32(part.Body, i*6+2)
 					option := cfb.U16(part.Body, i*6) & 0x3FFF
 					s.cut.read(option, int(int32(value)))
 					switch option {
+					case 4:
+						s.turn = int((int64(int32(value))*60000>>16%21600000 + 21600000) % 21600000)
+					case 0x1CB:
+						s.width = value
+					case 0x1CE:
+						s.dash = value
+					case 0x1D0, 0x1D1:
+						s.ends[option-0x1D0] = value
 					case 0x81, 0x82, 0x83, 0x84: // the text's distance from the edges
 						s.insets[option-0x81] = fmt.Sprintf(` %sIns="%d"`, [...]string{"l", "t", "r", "b"}[option-0x81], max(0, int(int32(value))))
 					case 0x182: // the opacity of the fill
@@ -146,11 +186,43 @@ func (d *doc) shapes() (map[int]shape, []odraw.Record) {
 			s.fill = ""
 		}
 		found[id] = s
+		return id, s
+	}
+	// group keeps the shapes of a group with the first, which stands for it.
+	var group func(r odraw.Record, depth int) (int, shape)
+	group = func(r odraw.Record, depth int) (id int, all shape) {
+		for i, inner := range odraw.Records(r.Body) {
+			d.spend(1)
+			var n int
+			var s shape
+			switch {
+			case inner.Kind == 0xF004:
+				n, s = read(inner)
+			case inner.Kind == 0xF003 && depth < 12:
+				n, s = group(inner, depth+1)
+			default:
+				continue
+			}
+			if i == 0 {
+				id, all = n, s
+			} else {
+				all.parts = append(all.parts, part{n, s})
+			}
+		}
+		found[id] = all
+		return id, all
 	}
 	rest := art[8+len(first.Body):]
 	for len(rest) > 9 { // one drawing for the text, one for the headers
 		drawing := odraw.First(rest[1:])
-		odraw.Walk(drawing.Body, 0, read)
+		for _, r := range odraw.Records(drawing.Body) {
+			switch r.Kind {
+			case 0xF003: // holds all the others
+				group(r, 0)
+			case 0xF004:
+				read(r)
+			}
+		}
 		rest = rest[min(9+len(drawing.Body), len(rest)):]
 	}
 	return found, store

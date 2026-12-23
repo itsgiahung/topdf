@@ -137,7 +137,11 @@ func TestTurnedCellsAndInlineShapes(t *testing.T) {
 		0, 0, 100, 0, 200, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x29, 0x76, 0, 1, 3, 0})
+		0x29, 0x76, 0, 1, 3, 0,
+		0x32, 0xD6, 6, 1, 2, 5, 3, 39, 0})
+	if p := r.cells[1].pad; r.cells[0].pad != nil || len(p) != 2 || p["top"] != 39 || p["bottom"] != 39 {
+		t.Fatalf("padding of one cell: %v", p)
+	}
 	if len(r.cells) != 2 || r.cells[0].flags>>2&7 != 3 || r.cells[1].flags != 0 {
 		t.Fatalf("%+v", r.cells)
 	}
@@ -198,5 +202,66 @@ func TestLongNumberKeepsTab(t *testing.T) {
 	d := &doc{uses: []listUse{{id: 1}}, lists: map[int][]level{1: {{text: "Điều \x00.", paras: []byte{0x11, 0x84, 0x98, 0xFE}}}}}
 	if got := d.numbering(); !strings.Contains(got, `<w:suff w:val="tab"/>`) {
 		t.Error(got)
+	}
+}
+
+// A group is drawn whole: its shapes at their places, a path of its own, and
+// the arrow head of a line.
+func TestGroup(t *testing.T) {
+	rec := func(ver, instance, kind int, body ...[]byte) []byte {
+		b := bytes.Join(body, nil)
+		return append(le.AppendUint32(le.AppendUint16(le.AppendUint16(nil, uint16(ver|instance<<4)), uint16(kind)), uint32(len(b))), b...)
+	}
+	ints := func(vs ...int32) (b []byte) {
+		for _, v := range vs {
+			b = le.AppendUint32(b, uint32(v))
+		}
+		return b
+	}
+	option := func(id uint16, v uint32) []byte { return le.AppendUint32(le.AppendUint16(nil, id), v) }
+	group := rec(15, 0, 0xF003,
+		rec(15, 0, 0xF004, rec(1, 0, 0xF009, ints(100, 100, 300, 200)), rec(2, 0, 0xF00A, ints(7, 1))),
+		rec(15, 0, 0xF004, rec(2, 32, 0xF00A, ints(8, 0x80)), rec(3, 2, 0xF00B, option(0x1D1, 2), option(0x1CB, 19050)), rec(0, 0, 0xF00F, ints(200, 150, 300, 200))),
+		rec(15, 0, 0xF004, rec(2, 19, 0xF00A, ints(9, 0)), rec(3, 1, 0xF00B, option(0x1CB, 9525)), rec(0, 0, 0xF00F, ints(100, 100, 200, 200))))
+	art := append(rec(15, 0, 0xF000), 0)
+	art = append(art, rec(15, 0, 0xF002, rec(15, 0, 0xF003, rec(15, 0, 0xF004, rec(2, 0, 0xF00A, ints(1, 5))), group))...)
+	d := &doc{table: append(make([]byte, 8), art...), main: make([]byte, 154+93*8)}
+	le.PutUint32(d.main[154+50*8:], 8)
+	le.PutUint32(d.main[154+50*8+4:], uint32(len(art)))
+	d.out.shapes, _ = d.shapes()
+	got := d.floating(anchor{id: 7, right: 2000, bottom: 1000})
+	for _, want := range []string{
+		`<wpg:wgp>`,
+		`<a:xfrm flipV="1"><a:off x="635000" y="317500"/><a:ext cx="635000" cy="317500"/></a:xfrm><a:prstGeom prst="straightConnector1">`,
+		`<a:ln w="19050"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:tailEnd type="stealth"/></a:ln>`,
+		`<a:cubicBezTo>`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %s in\n%s", want, got)
+		}
+	}
+}
+
+// Two paragraphs of one style with "no space between them" keep their space to
+// others; a level of a list sets the indent; columns may differ in width.
+func TestSpacingListsColumns(t *testing.T) {
+	d := &doc{text: []rune{'a', 13, 'b', 13, 'c', 13}, runs: []run{{}}, uses: []listUse{{id: 5}}, lists: map[int][]level{5: {{}}}}
+	for i, style := range []int{1, 2, 2} {
+		d.paras = append(d.paras, paraRun{i * 2, para{style: style, before: 120, after: 60, tight: true}})
+	}
+	got := d.blocks(0, 6)
+	var spaces []string
+	for _, part := range strings.Split(got, "<w:spacing ")[1:] {
+		spaces = append(spaces, part[:strings.Index(part, " w:line=")])
+	}
+	if want := `w:before="120" w:after="60"|w:before="120" w:after="0"|w:before="0" w:after="60"`; strings.Join(spaces, "|") != want {
+		t.Error(spaces)
+	}
+	if p := (para{left: 720, first: -360}).apply(d, []byte{0x0B, 0x46, 1, 0}); p.left != 0 || p.first != 0 || p.list != 1 {
+		t.Errorf("%+v", p)
+	}
+	cols := d.section([]byte{0x0B, 0x50, 1, 0, 0x03, 0xF2, 0, 0xB8, 0x0B, 0x04, 0xF2, 0, 0x64, 0, 0x03, 0xF2, 1, 0x70, 0x17}, func(string, string, int) string { return "" })
+	if !strings.Contains(cols, `<w:col w:w="3000" w:space="100"/><w:col w:w="6000" w:space="0"/>`) {
+		t.Error(cols)
 	}
 }

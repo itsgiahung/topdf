@@ -382,6 +382,7 @@ func (p para) apply(d *doc, list []byte) para {
 			if p.list != v {
 				p.list = v
 				if l := d.listLevel(v, p.level); l != nil {
+					p.left, p.first = 0, 0 // a level says nothing of an indent of 0
 					p = p.apply(d, l.paras)
 				}
 			}
@@ -508,7 +509,6 @@ func (p para) xml(d *doc, mark string) string {
 	} else {
 		fmt.Fprintf(&b, ` w:firstLine="%d"/>`, p.first)
 	}
-	flag(p.tight, "contextualSpacing")
 	if p.align > 0 && p.align < 6 {
 		fmt.Fprintf(&b, `<w:jc w:val="%s"/>`, [6]string{"left", "center", "right", "both", "distribute", "both"}[p.align])
 	}
@@ -525,6 +525,7 @@ type cell struct {
 	back       string
 	valign     int
 	rowsMerged int
+	pad        map[string]int
 }
 
 type row struct {
@@ -642,6 +643,17 @@ func readRow(list []byte) row {
 					r.edges[j] += move
 				}
 			}
+		case 0xD632:
+			each(cfb.U8(arg, 1), cfb.U8(arg, 2), func(c *cell) {
+				for i, side := range boxSides {
+					if cfb.U8(arg, 3)>>i&1 != 0 && cfb.U8(arg, 4) == 3 {
+						if c.pad == nil {
+							c.pad = map[string]int{}
+						}
+						c.pad[side] = cfb.U16(arg, 5)
+					}
+				}
+			})
 		case 0xD634:
 			for i, side := range boxSides {
 				if cfb.U8(arg, 3)>>i&1 != 0 && cfb.U8(arg, 4) == 3 {

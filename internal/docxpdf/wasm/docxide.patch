@@ -577,8 +577,13 @@
              .and_then(|p| read_zip_text(zip, &p));
 --- a/src/docx/emf.rs
 +++ b/src/docx/emf.rs
-@@ -79,10 +79,10 @@
+@@ -77,12 +77,17 @@
+     SetWindowOrgEx(i32, i32),
+     SetViewportExtEx(i32, i32),
      SetViewportOrgEx(i32, i32),
++    /// opencapt: the world transform; mode 1 resets it, 2 puts this one before
++    /// it, 3 after it, 4 sets it.
++    WorldTransform([f64; 6], u32),
      MoveToEx(i32, i32),
      LineTo(i32, i32),
 -    /// Cubic Bezier in 16-bit point form, continuing from the current point.
@@ -588,15 +593,67 @@
 -    PolyLineTo16(Vec<(i16, i16)>),
 +    PolyBezierTo(Vec<(i32, i32)>),
 +    PolyLineTo(Vec<(i32, i32)>),
++    /// EMR_POLYBEZIER: a start, then triples.
++    PolyBezier(Vec<(i32, i32)>),
      /// EMR_POLYGON / POLYLINE / POLYPOLYGON / POLYPOLYLINE, 16- or 32-bit:
      /// figures that do not use or move the current point.
      Poly {
-@@ -256,11 +256,11 @@
+@@ -115,6 +120,8 @@
+         handle: u32,
+         /// LOGFONT height: negative is the em size, positive the cell height.
+         height: i32,
++        /// opencapt: the average width of its characters, 0 for its own.
++        width: i32,
+         /// Text angle, tenths of a degree counter-clockwise.
+         escapement: i32,
+         bold: bool,
+@@ -139,6 +146,7 @@
+         rop: u32,
+     },
+     Rectangle(i32, i32, i32, i32),
++    Ellipse(i32, i32, i32, i32),
+     SelectObject(u32),
+     DeleteObject(u32),
+     /// Any record we don't decode — `(record_type, payload_bytes)`.
+@@ -200,7 +208,15 @@
+             }
+             EmfRecord::ExtTextOut { text, .. } => {
+                 if let Some((face, bold, italic)) = &current {
+-                    out.push((face.clone(), *bold, *italic, text.clone()));
++                    // opencapt: the signs of a missing Symbol come from other fonts.
++                    let (face, text) = match crate::fonts::symbols::in_picture(face, text) {
++                        Some((font, mut text)) => {
++                            text.retain(|c| crate::fonts::symbols::piece(c).is_none());
++                            (font.to_string(), text)
++                        }
++                        None => (face.clone(), text.clone()),
++                    };
++                    out.push((face, *bold, *italic, text));
+                 }
+             }
+             _ => {}
+@@ -256,11 +272,27 @@
          12 => xy(SetViewportOrgEx),
          27 => xy(MoveToEx),
          54 => xy(LineTo),
 -        88 => decode_polybezier16(payload)
 -            .map(PolyBezierTo16)
++        35 | 36 => {
++            let mode = if rec_type == 35 { Some(4) } else { u32_at(24) };
++            let mut m = [0.0; 6];
++            let read = (0..6).all(|k| {
++                let v = u32_at(4 * k).map(|v| f64::from(f32::from_bits(v)));
++                m[k] = v.unwrap_or(0.0);
++                v.is_some_and(f64::is_finite)
++            });
++            match mode {
++                Some(mode) if read || mode == 1 => WorldTransform(m, mode),
++                _ => Skip,
++            }
++        }
++        2 | 85 => decode_poly(payload, false, rec_type == 85)
++            .map(|mut polys| PolyBezier(polys.remove(0)))
++            .unwrap_or(Skip),
 +        5 | 88 => decode_poly(payload, false, rec_type == 88)
 +            .map(|mut polys| PolyBezierTo(polys.remove(0)))
              .unwrap_or(Skip),
@@ -607,7 +664,18 @@
              .unwrap_or(Skip),
          3 | 4 | 86 | 87 => decode_poly(payload, false, matches!(rec_type, 86 | 87))
              .map(|polys| Poly {
-@@ -362,14 +362,6 @@
+@@ -295,6 +327,10 @@
+             (Some(l), Some(t), Some(r), Some(b)) => Rectangle(l, t, r, b),
+             _ => Skip,
+         },
++        42 => match (i32_at(0), i32_at(4), i32_at(8), i32_at(12)) {
++            (Some(l), Some(t), Some(r), Some(b)) => Ellipse(l, t, r, b),
++            _ => Skip,
++        },
+         // cbBitsSrc at 88: a BITBLT with a bitmap source is left out.
+         76 if u32_at(88) == Some(0) => match (i32_at(16), i32_at(20), i32_at(24), i32_at(28)) {
+             (Some(x), Some(y), Some(w), Some(h)) => PatBlt {
+@@ -362,14 +398,6 @@
      Some(polys)
  }
  
@@ -622,6 +690,14 @@
  /// EMF COLORREF packs color as 0x00BBGGRR.
  fn colorref(v: u32) -> [u8; 3] {
      [
+@@ -423,6 +451,7 @@
+     Some(EmfRecord::CreateFont {
+         handle: i32_at(0) as u32,
+         height: i32_at(4),
++        width: i32_at(8),
+         escapement: i32_at(12),
+         bold: i32_at(20) >= 600,
+         italic: payload[24] != 0,
 --- a/src/docx/group.rs
 +++ b/src/docx/group.rs
 @@ -20,7 +20,7 @@
@@ -673,6 +749,19 @@
      apply_pic_props(&mut img, container, ctx.theme);
      Some(img)
  }
+@@ -882,7 +886,11 @@
+             };
+             max_height = max_height.max(pic_h + extra_h);
+ 
+-            if image.is_none() {
++            // opencapt: a group draws its pictures itself, at their places.
++            let group = container.descendants().any(|n| {
++                n.has_tag_name((super::WPG_NS, "wgp")) || n.has_tag_name((super::WPC_NS, "wpc"))
++            });
++            if image.is_none() && !group {
+                 image = inline_picture(container, ctx, display_w, display_h);
+             }
+         }
 --- a/src/docx/mod.rs
 +++ b/src/docx/mod.rs
 @@ -360,7 +360,7 @@
@@ -732,7 +821,18 @@
  
      let xml = roxmltree::Document::parse(&xml_content)
          .map_err(|e| Error::InvalidDocx(format!("word/document.xml: {e}")))?;
-@@ -2041,6 +2063,13 @@
+@@ -1234,6 +1256,10 @@
+             "tbl" => {
+                 ctx.fields = Default::default();
+                 let table = parse_table_node(node, &mut ctx, &mut lists);
++                // opencapt: every row was hidden.
++                if table.rows.is_empty() && wml(node, "tr").is_some() {
++                    continue;
++                }
+                 blocks.push(Block::Table(table));
+                 prev_list_num_id = None;
+             }
+@@ -2041,6 +2067,13 @@
      // --- Theme color key resolution ---
  
      #[test]
@@ -765,7 +865,14 @@
              list_number: self.number,
 --- a/src/docx/runs.rs
 +++ b/src/docx/runs.rs
-@@ -210,6 +210,7 @@
+@@ -206,10 +206,13 @@
+     fn picture_run(&self, img: EmbeddedImage) -> Run {
+         Run {
+             inline_image: Some(img),
+-            underline: self.underline,
++            // opencapt: the line would run through a lowered formula.
++            // shortcut: Word may draw it under the formula; nothing to check that with.
++            underline: self.underline && self.position == 0.0,
              underline_style: self.underline_style,
              color: self.color,
              vanish: self.vanish,
@@ -773,7 +880,27 @@
              ..self.minimal_run()
          }
      }
-@@ -1791,7 +1792,8 @@
+@@ -1607,6 +1610,19 @@
+         let bare_break = (run_node.tag_name().name() == "br").then_some(run_node);
+         for child in bare_break.into_iter().chain(run_node.children()) {
+             let child_ns = child.tag_name().namespace();
++            // opencapt: a hidden run hides its drawings too; a picture in the line
++            // becomes a hidden run below.
++            if fmt.vanish {
++                let in_line = |n: roxmltree::Node| {
++                    !n.descendants()
++                        .any(|n| matches!(n.tag_name().name(), "anchor" | "wgp" | "wpc" | "wsp"))
++                };
++                match child.tag_name().name() {
++                    "AlternateContent" | "pict" => continue,
++                    "drawing" if !in_line(child) => continue,
++                    _ => {}
++                }
++            }
+             if child.has_tag_name((MC_NS_TOP, "AlternateContent")) {
+                 let branch = super::xml::mc_selected_branch(child);
+                 if let Some((branch, true)) = branch {
+@@ -1791,7 +1807,8 @@
                              }
                              pending_text.extend(part.chars().map(|c| match c {
                                  '\n' => ' ',
@@ -783,7 +910,7 @@
                                  c => c,
                              }));
                              if glue {
-@@ -2060,6 +2062,16 @@
+@@ -2060,6 +2077,16 @@
          .unwrap_or(false)
          || page_break_before_content;
  
@@ -802,7 +929,42 @@
  
 --- a/src/docx/tables.rs
 +++ b/src/docx/tables.rs
-@@ -530,7 +530,18 @@
+@@ -493,7 +493,10 @@
+             .and_then(|pr| wml(pr, "tblCellMar"))
+             .map(|mar| merge_cell_margins(mar, cell_margins));
+         let mut cells = Vec::new();
++        // opencapt: Word leaves out a row that holds only hidden paragraphs.
++        let mut hidden = true;
+         let mut grid_col = grid_before;
++        let mut merging = false;
+         for &tc in &row_cells[ri] {
+             let ci = grid_col;
+             let tc_pr = wml(tc, "tcPr");
+@@ -516,6 +519,23 @@
+                 .and_then(|v| v.parse::<u16>().ok())
+                 .unwrap_or(1);
+ 
++            // opencapt: hMerge is the older way to say gridSpan, still written by
++            // SQL Server's reports: the cells that go on belong to the first one.
++            let h_merge = tc_pr.and_then(|pr| wml(pr, "hMerge"));
++            let first = h_merge.and_then(|n| n.attribute((WML_NS, "val"))) == Some("restart");
++            if merging
++                && h_merge.is_some()
++                && !first
++                && let Some(whole) = cells.last_mut()
++            {
++                let whole: &mut TableCell = whole;
++                whole.grid_span = whole.grid_span.saturating_add(grid_span.max(1));
++                whole.width += cell_width;
++                grid_col += grid_span.max(1) as usize;
++                continue;
++            }
++            merging = first;
++
+             let v_merge = tc_pr
+                 .and_then(|pr| wml(pr, "vMerge"))
+                 .map(|n| match n.attribute((WML_NS, "val")) {
+@@ -530,7 +550,18 @@
                  .unwrap_or(CellVAlign::Top);
  
              let text_direction = match tc_pr.and_then(|pr| wml_attr(pr, "textDirection")) {
@@ -822,6 +984,36 @@
                  Some("btLr" | "lr" | "lrV" | "lrTbV") => TextDirection::BtLr,
                  _ => TextDirection::LrTb,
              };
+@@ -869,6 +900,11 @@
+                         space_after
+                     };
+                     let tab_stops = super::resolve_tab_stops(ppr, para_style);
++                    hidden &= mark.vanish
++                        && runs.iter().all(|r| r.vanish)
++                        && parsed.floating_images.is_empty()
++                        && parsed.textboxes.is_empty()
++                        && parsed.connectors.is_empty();
+                     cell_blocks.push(Block::Paragraph(Paragraph {
+                         deleted_text: parsed.deleted_text,
+                         widow_control: super::paragraph::widow_control(
+@@ -932,6 +968,7 @@
+                 } else if n.has_tag_name((WML_NS, "tbl")) {
+                     ctx.fields = Default::default();
+                     let nested = parse_table_node(*n, ctx, cell_lists);
++                    hidden &= nested.rows.is_empty();
+                     cell_blocks.push(Block::Table(nested));
+                 }
+             }
+@@ -961,6 +998,9 @@
+             });
+             grid_col += grid_span as usize;
+         }
++        if hidden && !cells.is_empty() {
++            continue;
++        }
+         let end_mark = row_end_mark(&cells, ctx, lists);
+         rows.push(TableRow {
+             cells,
 --- a/src/docx/textbox.rs
 +++ b/src/docx/textbox.rs
 @@ -161,6 +161,7 @@
@@ -1078,6 +1270,87 @@
          z_index: 0,
          v_from_line: false,
          on_line: false,
+--- a/src/docx/wmf.rs
++++ b/src/docx/wmf.rs
+@@ -355,6 +355,9 @@
+     };
+     // WMF objects take the first free slot; EMF handles are numbered from 1.
+     let mut slots: Vec<Option<u32>> = Vec::new();
++    // opencapt: the character set of each font, and of the one selected.
++    let mut charsets = std::collections::HashMap::new();
++    let mut charset = 0;
+     let mut next_handle = 1u32;
+     let mut alloc = |slots: &mut Vec<Option<u32>>| -> u32 {
+         let h = next_handle;
+@@ -425,6 +428,7 @@
+             0x012d => {
+                 if let Some(Some(h)) = slots.get(pi(0)? as usize) {
+                     recs.push(rec(37, &[*h]));
++                    charset = charsets.get(h).copied().unwrap_or(charset);
+                 }
+             }
+             0x01f0 => {
+@@ -476,6 +480,7 @@
+             0x02fb => {
+                 let h = alloc(&mut slots);
+                 recs.push(emf_font(h, p)?);
++                charsets.insert(h, *p.get(13)?);
+             }
+             // META_EXTTEXTOUT: y, x, count, options, [clip rect], string, [dx].
+             0x0a32 => {
+@@ -486,7 +491,7 @@
+                 let dx: Vec<i32> = (0..n)
+                     .map_while(|k| le_i16(p, dx_at + 2 * k).map(i32::from))
+                     .collect();
+-                recs.push(emf_text(x, y, text, if dx.len() == n { &dx } else { &[] }));
++                recs.push(emf_text(x, y, text, charset, if dx.len() == n { &dx } else { &[] }));
+                 painted = true;
+             }
+             // META_TEXTOUT: count, string, y, x.
+@@ -494,7 +499,7 @@
+                 let n = pi(0)?.max(0) as usize;
+                 let text = p.get(2..2 + n)?;
+                 let k = (2 + n + (n & 1)) / 2;
+-                recs.push(emf_text(pi(k + 1)?, pi(k)?, text, &[]));
++                recs.push(emf_text(pi(k + 1)?, pi(k)?, text, charset, &[]));
+                 painted = true;
+             }
+             _ => {}
+@@ -585,8 +590,23 @@
+     Some(emf_record(82, &body))
+ }
+ 
+-/// EMR_EXTTEXTOUTW at (x, y) for Latin-1 `text`, with its advances if given.
+-fn emf_text(x: i32, y: i32, text: &[u8], dx: &[i32]) -> Vec<u8> {
++/// The Vietnamese letters of code page 1258; that for Central Europe shares Đ.
++fn letter(b: u8, charset: u8) -> u16 {
++    match (charset, b) {
++        (163 | 238, 0xD0) => 0x110,
++        (163 | 238, 0xF0) => 0x111,
++        (163, 0xC3) => 0x102,
++        (163, 0xE3) => 0x103,
++        (163, 0xD5) => 0x1A0,
++        (163, 0xF5) => 0x1A1,
++        (163, 0xDD) => 0x1AF,
++        (163, 0xFD) => 0x1B0,
++        _ => u16::from(b),
++    }
++}
++
++/// EMR_EXTTEXTOUTW at (x, y) for `text`, with its advances if given.
++fn emf_text(x: i32, y: i32, text: &[u8], charset: u8, dx: &[i32]) -> Vec<u8> {
+     let mut body = Vec::new();
+     body.extend_from_slice(&[0u8; 16]); // bounds
+     body.extend_from_slice(&1u32.to_le_bytes()); // GM_COMPATIBLE
+@@ -605,7 +625,7 @@
+     body.extend_from_slice(&(off_dx as u32).to_le_bytes());
+     let mut string: Vec<u8> = text
+         .iter()
+-        .flat_map(|&b| (b as u16).to_le_bytes())
++        .flat_map(|&b| letter(b, charset).to_le_bytes())
+         .collect();
+     string.resize(string_len, 0);
+     body.extend_from_slice(&string);
 --- a/src/fonts/embed.rs
 +++ b/src/fonts/embed.rs
 @@ -717,6 +717,14 @@
@@ -1108,17 +1381,18 @@
  use std::collections::{BTreeMap, HashMap};
 --- a/src/fonts/resolve.rs
 +++ b/src/fonts/resolve.rs
-@@ -131,6 +131,9 @@
+@@ -131,6 +131,10 @@
      "MS Gothic",
      "Noto Sans Symbols 2",
      "DejaVu Sans",
 +    // opencapt: all that Android has. Its Noto Sans CJK is a variable font, which a PDF cannot hold.
 +    "Noto Sans Symbols",
++    "Noto Sans Math",
 +    "Noto Serif CJK SC",
  ];
  
  const BAHNSCHRIFT_ASCENT: f32 = 0.9965;
-@@ -265,6 +268,17 @@
+@@ -265,6 +269,17 @@
      }
  }
  
@@ -1136,7 +1410,7 @@
  fn has_cjk_chars(chars: &FastSet<char>) -> bool {
      chars.iter().any(|&c| crate::docx::is_east_asian_char(c))
  }
-@@ -673,7 +687,11 @@
+@@ -673,7 +688,11 @@
      let style = std::cell::Cell::new((bold, italic));
      let mut try_candidate = |name: &str| {
          let (bold, italic) = style.get();
@@ -1149,7 +1423,7 @@
      };
  
      // Word looks the run's whole name up: "Archivo;sans-serif" has no entry
-@@ -816,6 +834,10 @@
+@@ -816,6 +835,10 @@
              } else {
                  family_fallback(family, table_entry.and_then(|e| e.charset))
              };
@@ -1162,7 +1436,7 @@
              substituted.set(true);
 --- a/src/fonts/symbols.rs
 +++ b/src/fonts/symbols.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,239 @@
 +//! The fonts of signs (Wingdings, Symbol…) that every Windows has and hardly
 +//! any other computer: without them their codes are turned to Unicode, which
 +//! other fonts draw. Else a tick (Wingdings `ü`) would print as a letter.
@@ -1184,6 +1458,10 @@
 +    ("wingdings 2", WINGDINGS_2),
 +    ("wingdings 3", WINGDINGS_3),
 +    ("webdings", WEBDINGS),
++    ("mt extra", MT_EXTRA),
++    ("euclid symbol", SYMBOL),
++    ("euclid extra", MT_EXTRA),
++    ("euclid math one", &[(0x82, '\\')]),
 +];
 +
 +pub(crate) fn look_up(index: &FontIndex) {
@@ -1227,6 +1505,108 @@
 +    *font = format!("{} signs", name.split(' ').next().unwrap_or_default());
 +}
 +
++/// The font and text to draw in a picture instead of `text` in a missing font
++/// of signs: formulas of MathType are pictures full of Symbol. Parts of tall
++/// brackets, arrows and hats become codes of `piece`.
++pub(crate) fn in_picture(font: &str, text: &str) -> Option<(&'static str, String)> {
++    let name = font.trim().to_ascii_lowercase();
++    if !LACKING.with_borrow(|l| l.contains(&name.as_str())) {
++        return None;
++    }
++    let signs = ALL.iter().find(|f| f.0 == name)?.1;
++    let text = text.chars().map(|c| {
++        let code = c as u32 & 0xFF;
++        let part = match name.as_str() {
++            "symbol" | "euclid symbol" => matches!(code, 0xE6..=0xEF | 0xF6..=0xFE),
++            "mt extra" | "euclid extra" => matches!(code, 0x72 | 0x75 | 0xB7),
++            _ => false,
++        };
++        let part = part.then(|| char::from_u32(PIECES + code)).flatten();
++        let sign = || signs.iter().find(|s| u32::from(s.0) == code).map(|s| s.1);
++        part.or_else(sign).unwrap_or(if code <= 0x20 { ' ' } else { '▪' })
++    });
++    Some(("Times New Roman", text.collect()))
++}
++
++const PIECES: u32 = 0xE100;
++
++/// What GDI takes for the average width of a font of signs, in ems: MathType
++/// asks for this width times the stretch it wants.
++pub(crate) fn average_width(font: &str) -> Option<f64> {
++    match font.trim().to_ascii_lowercase().as_str() {
++        "symbol" | "euclid symbol" => Some(0.591),
++        "mt extra" | "euclid extra" => Some(0.896),
++        _ => None,
++    }
++}
++
++/// The outline of a part that `in_picture` gave, in thousandths of the font
++/// size, and how far it moves the pen. The sizes are those of Adobe's Symbol.
++pub(crate) fn piece(c: char) -> Option<(Vec<(f64, f64)>, f64)> {
++    const BAR: &[(i16, i16)] = &[(0, -85), (55, -85), (55, 925), (0, 925)];
++    const SQUARE: &[(i16, i16)] = &[(0, -80), (55, -80), (55, 871), (341, 871), (341, 926), (0, 926)];
++    const ROUND: &[(i16, i16)] = &[
++        (40, -293), (40, 100), (62, 330), (125, 540), (235, 735), (436, 926), (436, 890),
++        (275, 715), (175, 525), (115, 325), (92, 100), (92, -293),
++    ];
++    const CURLY: &[(i16, i16)] = &[
++        (201, -75), (201, 600), (225, 740), (290, 850), (439, 926), (439, 900), (335, 830),
++        (278, 730), (255, 600), (255, -75),
++    ];
++    const MIDDLE: &[(i16, i16)] = &[
++        (201, -85), (201, 260), (180, 340), (130, 390), (14, 425), (130, 460), (180, 510),
++        (201, 590), (201, 935), (255, 935), (255, 600), (235, 510), (180, 460), (100, 425),
++        (180, 390), (235, 340), (255, 250), (255, -85),
++    ];
++    const LINE: &[(i16, i16)] = &[(0, 90), (380, 90), (380, 130), (0, 130)];
++    const ARROW: &[(i16, i16)] = &[
++        (0, 90), (240, 90), (190, 10), (360, 110), (190, 210), (240, 130), (0, 130),
++    ];
++    const HAT: &[(i16, i16)] = &[(0, 350), (1085, 560), (2170, 350), (2155, 315), (1085, 510), (15, 315)];
++    let code = (c as u32).checked_sub(PIECES).filter(|&c| c < 0x100)?;
++    // The right brackets are the left ones turned over, at (x of the turn).
++    let (shape, width, right, down) = match code {
++        0xE6 => (ROUND, 384, None, None),
++        0xE7 => (BAR, 384, Some(-40), None),
++        0xE8 => (ROUND, 384, None, Some(633)),
++        0xE9 => (SQUARE, 384, None, None),
++        0xEA => (BAR, 384, None, None),
++        0xEB => (SQUARE, 384, None, Some(846)),
++        0xEC => (CURLY, 494, None, None),
++        0xED => (MIDDLE, 494, None, None),
++        0xEE => (CURLY, 494, None, Some(851)),
++        0xEF => (BAR, 494, Some(-201), None),
++        0xF6 => (ROUND, 384, Some(490), None),
++        0xF7 => (BAR, 384, Some(450), None),
++        0xF8 => (ROUND, 384, Some(490), Some(633)),
++        0xF9 => (SQUARE, 384, Some(360), None),
++        0xFA => (BAR, 384, Some(360), None),
++        0xFB => (SQUARE, 384, Some(360), Some(846)),
++        0xFC => (CURLY, 494, Some(456), None),
++        0xFD => (MIDDLE, 494, Some(456), None),
++        0xFE => (CURLY, 494, Some(456), Some(851)),
++        0x72 => (ARROW, 360, None, None),
++        0x75 => (LINE, 330, None, None),
++        0xB7 => (HAT, 2170, None, None),
++        _ => return None,
++    };
++    let outline = shape.iter().map(|&(x, y)| {
++        let x = match right {
++            Some(by) if by < 0 => f64::from(x) - f64::from(by), // moved, not turned
++            Some(by) => f64::from(by) - f64::from(x),
++            None => f64::from(x),
++        };
++        (x, down.map_or(f64::from(y), |by: i16| f64::from(by) - f64::from(y)))
++    });
++    Some((outline.collect(), f64::from(width)))
++}
++
++/// MathType's own font, as far as it is known.
++static MT_EXTRA: &[(u8, char)] = &[
++    (0x4B, '…'), (0x4C, '⋯'), (0x4D, '⋮'), (0x4F, '⋱'), (0x50, '∥'), (0x68, 'ℏ'), (0x6C, 'ℓ'),
++    (0x6D, '∓'), (0xA1, 'ℝ'), (0xA2, 'ℤ'), (0xA3, 'ℂ'), (0xA4, 'ℚ'), (0xA5, 'ℕ'),
++];
++
 +static SYMBOL: &[(u8, char)] = &[
 +    (0x21, '!'), (0x22, '∀'), (0x23, '#'), (0x24, '∃'), (0x25, '%'), (0x26, '&'), (0x27, '∋'),
 +    (0x28, '('), (0x29, ')'), (0x2A, '∗'), (0x2B, '+'), (0x2C, ','), (0x2D, '−'), (0x2E, '.'),
@@ -1237,7 +1617,7 @@
 +    (0x4B, 'Κ'), (0x4C, 'Λ'), (0x4D, 'Μ'), (0x4E, 'Ν'), (0x4F, 'Ο'), (0x50, 'Π'), (0x51, 'Θ'),
 +    (0x52, 'Ρ'), (0x53, 'Σ'), (0x54, 'Τ'), (0x55, 'Υ'), (0x56, 'ς'), (0x57, 'Ω'), (0x58, 'Ξ'),
 +    (0x59, 'Ψ'), (0x5A, 'Ζ'), (0x5B, '['), (0x5C, '∴'), (0x5D, ']'), (0x5E, '⊥'), (0x5F, '_'),
-+    (0x61, 'α'), (0x62, 'β'), (0x63, 'χ'), (0x64, 'δ'), (0x65, 'ε'), (0x66, 'φ'), (0x67, 'γ'),
++    (0x60, '‾'),    (0x61, 'α'), (0x62, 'β'), (0x63, 'χ'), (0x64, 'δ'), (0x65, 'ε'), (0x66, 'φ'), (0x67, 'γ'),
 +    (0x68, 'η'), (0x69, 'ι'), (0x6A, 'ϕ'), (0x6B, 'κ'), (0x6C, 'λ'), (0x6D, 'μ'), (0x6E, 'ν'),
 +    (0x6F, 'ο'), (0x70, 'π'), (0x71, 'θ'), (0x72, 'ρ'), (0x73, 'σ'), (0x74, 'τ'), (0x75, 'υ'),
 +    (0x76, 'ϖ'), (0x77, 'ω'), (0x78, 'ξ'), (0x79, 'ψ'), (0x7A, 'ζ'), (0x7B, '{'), (0x7C, '|'),
@@ -2950,16 +3330,147 @@
      }
 --- a/src/pdf/emf.rs
 +++ b/src/pdf/emf.rs
-@@ -278,23 +278,20 @@
+@@ -19,8 +19,10 @@
+     Brush(Option<[u8; 3]>),
+     Pen(Option<([u8; 3], i32)>),
+     Font {
++        face: String,
+         key: String,
+         height: i32,
++        width: i32,
+         escapement: i32,
+     },
+ }
+@@ -31,12 +33,15 @@
+     window_ext: (i32, i32),
+     viewport_org: (i32, i32),
+     viewport_ext: (i32, i32),
++    /// x' = m11 x + m21 y + dx, y' = m12 x + m22 y + dy.
++    world: [f64; 6],
+     current_pt: (i32, i32),
+     fill_rule: FillRule,
+     /// `None` is the null brush / pen.
+     selected_brush: Option<[u8; 3]>,
+     selected_pen: Option<([u8; 3], i32)>,
+-    font: Option<(String, i32, i32)>,
++    /// Its name in the document, its key, height, width and escapement.
++    font: Option<(String, String, i32, i32, i32)>,
+     text_color: [u8; 3],
+     text_align: u32,
+     /// Between BEGINPATH and the record that paints or discards the path.
+@@ -50,6 +55,7 @@
+             window_ext: default_ext,
+             viewport_org: (0, 0),
+             viewport_ext: default_ext,
++            world: IDENTITY,
+             current_pt: (0, 0),
+             fill_rule: FillRule::Alternate,
+             // GDI's defaults: WHITE_BRUSH, BLACK_PEN, black text.
+@@ -63,6 +69,20 @@
+     }
+ }
+ 
++const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
++
++/// The transform that does `a`, then `b`.
++fn then(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
++    [
++        a[0] * b[0] + a[1] * b[2],
++        a[0] * b[1] + a[1] * b[3],
++        a[2] * b[0] + a[3] * b[2],
++        a[2] * b[1] + a[3] * b[3],
++        a[4] * b[0] + a[5] * b[2] + b[4],
++        a[4] * b[1] + a[5] * b[3] + b[5],
++    ]
++}
++
+ /// Compose the EMF → form-XObject (1×1 unit box) mapping for a logical point.
+ struct Mapper {
+     /// The header's frame in device pixels, mapped onto the unit box.
+@@ -75,7 +95,9 @@
+     }
+ 
+     fn map_f(&self, state: &EmfState, x: f64, y: f64) -> (f32, f32) {
+-        // logical → device
++        // world → logical → device
++        let [m11, m12, m21, m22, tx, ty] = state.world;
++        let (x, y) = (m11 * x + m21 * y + tx, m12 * x + m22 * y + ty);
+         let dx = (x - state.window_org.0 as f64) * state.viewport_ext.0 as f64
+             / state.window_ext.0 as f64
+             + state.viewport_org.0 as f64;
+@@ -202,6 +224,14 @@
+             SetWindowExtEx(x, y) => state.window_ext = ((*x).max(1), (*y).max(1)),
+             SetViewportOrgEx(x, y) => state.viewport_org = (*x, *y),
+             SetViewportExtEx(x, y) => state.viewport_ext = ((*x).max(1), (*y).max(1)),
++            WorldTransform(m, mode) => {
++                state.world = match mode {
++                    1 => IDENTITY,
++                    2 => then(*m, state.world),
++                    3 => then(state.world, *m),
++                    _ => *m,
++                }
++            }
+             SetTextColor(c) => state.text_color = lum_color(*c),
+             SetTextAlign(a) => state.text_align = *a,
+             SaveDc => {
+@@ -231,17 +261,21 @@
+             CreateFont {
+                 handle,
+                 height,
++                width,
+                 escapement,
+                 bold,
+                 italic,
+                 face,
+             } => {
+-                let key = font_key_for(face, *bold, *italic);
++                let drawn = crate::fonts::symbols::in_picture(face, "").map_or(&face[..], |f| f.0);
++                let key = font_key_for(drawn, *bold, *italic);
+                 self.objects.insert(
+                     *handle,
+                     EmfObject::Font {
++                        face: face.clone(),
+                         key,
+                         height: *height,
++                        width: *width,
+                         escapement: *escapement,
+                     },
+                 );
+@@ -259,10 +293,12 @@
+                     Some(EmfObject::Brush(c)) => state.selected_brush = c,
+                     Some(EmfObject::Pen(p)) => state.selected_pen = p,
+                     Some(EmfObject::Font {
++                        face,
+                         key,
+                         height,
++                        width,
+                         escapement,
+-                    }) => state.font = Some((key, height, escapement)),
++                    }) => state.font = Some((face, key, height, width, escapement)),
+                     None => {}
+                 }
+             }
+@@ -278,23 +314,32 @@
                  state.current_pt = (*x, *y);
              }
              LineTo(x, y) => self.line_to(&[(*x, *y)]),
 -            PolyLineTo16(pts) => {
 -                let pts: Vec<_> = pts.iter().map(|p| (p.0 as i32, p.1 as i32)).collect();
 -                self.line_to(&pts);
--            }
--            PolyBezierTo16(pts) => {
 +            PolyLineTo(pts) => self.line_to(pts),
++            PolyBezier(pts) => {
++                if let [start, rest @ ..] = &pts[..] {
++                    let at = state.current_pt;
++                    let (u, v) = self.mapper.map(state, start.0, start.1);
++                    if state.in_path {
++                        self.content.move_to(u, v);
++                    }
++                    state.current_pt = *start;
++                    self.record(&PolyBezierTo(rest.to_vec()));
++                    self.state.current_pt = at;
++                }
+             }
+-            PolyBezierTo16(pts) => {
 +            PolyBezierTo(pts) => {
                  let open = !state.in_path;
                  if open {
@@ -2978,6 +3489,193 @@
                  }
                  if open {
                      self.stroke();
+@@ -360,6 +405,29 @@
+                 self.rect(*l, *t, *r - *l, *b - *t);
+                 self.paint(FillRule::Winding);
+             }
++            Ellipse(l, t, r, b) => {
++                let (l, t, r, b) = (*l as f64, *t as f64, *r as f64, *b as f64);
++                let (cx, cy) = ((l + r) / 2.0, (t + b) / 2.0);
++                // How far along the tangent a curve for a quarter has its handles.
++                let (kx, ky) = ((r - l) * 0.276_142, (b - t) * 0.276_142);
++                let m = |x: f64, y: f64| self.mapper.map_f(state, x, y);
++                let start = m(r, cy);
++                let quarters = [
++                    [m(r, cy + ky), m(cx + kx, b), m(cx, b)],
++                    [m(cx - kx, b), m(l, cy + ky), m(l, cy)],
++                    [m(l, cy - ky), m(cx - kx, t), m(cx, t)],
++                    [m(cx + kx, t), m(r, cy - ky), start],
++                ];
++                let in_path = state.in_path;
++                self.content.move_to(start.0, start.1);
++                for [a, b, c] in quarters {
++                    self.content.cubic_to(a.0, a.1, b.0, b.1, c.0, c.1);
++                }
++                self.content.close_path();
++                if !in_path {
++                    self.paint(FillRule::Winding);
++                }
++            }
+             PatBlt { x, y, w, h, rop } => {
+                 let color = match rop {
+                     0x00F0_0021 => state.selected_brush,  // PATCOPY
+@@ -465,11 +533,17 @@
+     /// EMR_EXTTEXTOUTW: the reference point sits per SETTEXTALIGN (top, baseline or
+     /// bottom; left, centre or right) and each glyph advances by its Dx entry.
+     // ponytail: no clipping (INTERSECTCLIPRECT/EXTSELECTCLIPRGN), opaque
+-    // backgrounds, escapement or TA_UPDATECP; add when a fixture needs them.
++    // backgrounds or escapement; add when a fixture needs them.
+     fn text(&mut self, x: i32, y: i32, text: &str, dx: &[i32]) {
+-        let Some((key, height, escapement)) = &self.state.font else {
++        // opencapt: TA_UPDATECP writes at the current point and moves it along.
++        // Every formula of MathType does so.
++        let at_point = self.state.text_align & 1 != 0;
++        let (x, y) = if at_point { self.state.current_pt } else { (x, y) };
++        let Some((face, key, height, font_width, escapement)) = &self.state.font else {
+             return;
+         };
++        let signs = crate::fonts::symbols::in_picture(face, text);
++        let text = signs.as_ref().map_or(text, |s| &s.1);
+         let Some(entry) = self.fonts.get(key) else {
+             return;
+         };
+@@ -486,13 +560,30 @@
+             h if h > 0 => h as f64 / line_ratio as f64,
+             _ => return,
+         };
++        // opencapt: tall brackets and wide hats are signs stretched by a width.
++        let stretch = match crate::fonts::symbols::average_width(face) {
++            Some(own) if *font_width != 0 => (*font_width as f64).abs() / (own * em),
++            _ => 1.0,
++        };
+         let chars: Vec<char> = text.chars().collect();
++        // opencapt: signs the font lacks come from the fonts that stand in for it.
++        let others = match chars.iter().all(|&c| entry.has_char(c)) {
++            true => Vec::new(),
++            false => super::line_sizing::glyph_fallbacks(self.fonts),
++        };
++        let face_of = |c: char| {
++            let other = || others.iter().copied().find(|e| e.has_char(c));
++            if entry.has_char(c) { entry } else { other().unwrap_or(entry) }
++        };
+         let advances: Vec<f64> = if dx.len() >= chars.len() {
+             dx.iter().map(|&d| d as f64).collect()
+         } else {
+             chars
+                 .iter()
+-                .map(|&c| entry.char_width_1000(c) as f64 * em / 1000.0)
++                .map(|&c| match crate::fonts::symbols::piece(c) {
++                    Some((_, width)) => width * em * stretch / 1000.0,
++                    None => face_of(c).char_width_1000(c) as f64 * em * stretch / 1000.0,
++                })
+                 .collect()
+         };
+         let width: f64 = advances.iter().take(chars.len()).sum();
+@@ -515,30 +606,83 @@
+         let (u1, _) = self.mapper.map_f(&self.state, x0 + 1.0, baseline);
+         let (_, v1) = self.mapper.map_f(&self.state, x0, baseline + 1.0);
+         let (sx, sy) = (u1 - u, v - v1);
+-        let (sin, cos) = (sin as f32, cos as f32);
+-
+-        self.used_fonts
+-            .insert(entry.pdf_name.clone(), entry.font_ref);
+-        let c = &mut self.content;
+-        c.begin_text();
+-        c.set_font(Name(entry.pdf_name.as_bytes()), 1.0);
+-        fill_rgb(c, self.state.text_color);
+-        let (ex, ey) = (sx * em as f32, sy * em as f32);
+-        c.set_text_matrix([ex * cos, ex * sin, -ey * sin, ey * cos, u, v]);
+-        let mut items = Vec::with_capacity(chars.len() * 2);
+-        let mut buf = [0u8; 4];
+-        for (i, &ch) in chars.iter().enumerate() {
+-            items.push(TjItem::Text(entry.encode(ch.encode_utf8(&mut buf))));
+-            if i + 1 < chars.len() {
+-                // TJ subtracts thousandths of the em from the glyph's own advance.
+-                let adjust = entry.char_width_1000(ch) as f64 - advances[i] * 1000.0 / em;
+-                if adjust.abs() > 0.01 {
+-                    items.push(TjItem::Adjust(adjust as f32));
++        let color = self.state.text_color;
++        let (mut at, mut from) = (0.0, 0);
++        while from < chars.len() {
++            // What lies `right` of the text's start and `up` from its baseline.
++            let place = |right: f64, up: f64| {
++                let (x, y) = (right * cos - up * sin, right * sin + up * cos);
++                self.mapper.map_f(&self.state, x0 + x, baseline - y)
++            };
++            if let Some((outline, _)) = crate::fonts::symbols::piece(chars[from]) {
++                let c = &mut self.content;
++                for (i, (px, py)) in outline.into_iter().enumerate() {
++                    let (u, v) = place(at + px * em * stretch / 1000.0, py * em / 1000.0);
++                    if i == 0 {
++                        c.move_to(u, v);
++                    } else {
++                        c.line_to(u, v);
++                    }
++                }
++                c.close_path();
++                fill_rgb(c, color);
++                c.fill_nonzero();
++                at += advances[from];
++                from += 1;
++                continue;
++            }
++            let (own, entry) = (entry, face_of(chars[from]));
++            let same = |&&c: &&char| {
++                crate::fonts::symbols::piece(c).is_none() && std::ptr::eq(face_of(c), entry)
++            };
++            // A sign from another font is drawn alone, no wider than Symbol's.
++            let (to, squeeze) = if std::ptr::eq(entry, own) {
++                (from + chars[from..].iter().take_while(same).count(), 1.0)
++            } else {
++                let width = match chars[from] {
++                    '∈' | '∉' | '⊂' | '⊃' | '⊆' | '⊇' | '∀' => 713.0,
++                    '⊥' => 658.0,
++                    '∠' | '∪' | '∩' => 768.0,
++                    '∃' => 549.0,
++                    _ => f32::MAX,
++                };
++                (from + 1, (width / entry.char_width_1000(chars[from]).max(1.0)).min(1.0))
++            };
++            let squeeze = squeeze * stretch as f32;
++            let (u, v) = place(at, 0.0);
++            self.used_fonts
++                .insert(entry.pdf_name.clone(), entry.font_ref);
++            let c = &mut self.content;
++            c.begin_text();
++            c.set_font(Name(entry.pdf_name.as_bytes()), 1.0);
++            fill_rgb(c, color);
++            let (ex, ey) = (sx * em as f32, sy * em as f32);
++            let (sin, cos) = (sin as f32, cos as f32);
++            c.set_text_matrix([ex * cos * squeeze, ex * sin * squeeze, -ey * sin, ey * cos, u, v]);
++            let mut items = Vec::with_capacity((to - from) * 2);
++            let mut buf = [0u8; 4];
++            for (i, &ch) in chars.iter().enumerate().take(to).skip(from) {
++                items.push(TjItem::Text(entry.encode(ch.encode_utf8(&mut buf))));
++                if i + 1 < to {
++                    // TJ subtracts thousandths of the em from the glyph's own advance.
++                    let adjust = entry.char_width_1000(ch) as f64 - advances[i] * 1000.0 / (em * stretch);
++                    if adjust.abs() > 0.01 {
++                        items.push(TjItem::Adjust(adjust as f32));
++                    }
+                 }
+             }
++            c.show_positioned(&items);
++            c.end_text();
++            at += advances[from..to].iter().sum::<f64>();
++            from = to;
++        }
++        if at_point && align & 6 != 6 {
++            let run = if align & 6 == 2 { -width } else { width };
++            self.state.current_pt = (
++                x.saturating_add((run * cos).round() as i32),
++                y.saturating_sub((run * sin).round() as i32),
++            );
+         }
+-        c.show_positioned(&items);
+-        c.end_text();
+     }
+ }
+ 
 --- a/src/pdf/fonts.rs
 +++ b/src/pdf/fonts.rs
 @@ -278,7 +278,13 @@
@@ -3230,7 +3928,31 @@
          for run in &mut out[start..] {
              run.char_spacing = gap;
          }
-@@ -2833,7 +2877,8 @@
+@@ -2375,12 +2419,23 @@
+     let effects = opts.effects.unwrap_or(&EMPTY_EFFECTS);
+     let width = (width - cjk.line_reserve).max(1.0);
+     if runs.iter().any(|r| r.is_tab) {
++        // shortcut: with text on both sides of a float a line keeps the whole
++        // width; words would have to jump the float as `dual` lets them.
++        let line_widths: Vec<f32> = match (opts.dual, opts.per_line_widths) {
++            (Some(dual), _) => dual
++                .iter()
++                .map(|&(_, w, _, right)| if right > 0.0 { width } else { w })
++                .collect(),
++            (None, Some(widths)) => widths.to_vec(),
++            (None, None) => Vec::new(),
++        };
+         build_tabbed_line(
+             runs,
+             ctx.fonts,
+             opts.tab_stops,
+             opts.indent_left,
+             width,
++            &line_widths,
+             opts.indent_right,
+             opts.hanging,
+             inline_images,
+@@ -2833,7 +2888,8 @@
                  last_space_run = Some(run);
              }
              let space_rtl = last_space_run.is_some_and(|r| r.rtl);
@@ -3240,7 +3962,7 @@
              // current_chunks still holds what precedes this word on its line,
              // so a wrap below keeps the space at the end of the finished line.
              if std::mem::take(&mut pending_real_space) {
-@@ -3459,7 +3504,13 @@
+@@ -3459,7 +3515,13 @@
              // Bridge the underline across the space preceding this word when the
              // space's own run is underlined, so a continuously-underlined run
              // renders as one unbroken line rather than per-word segments.
@@ -3255,7 +3977,36 @@
                  current_chunks.extend(space_underline(
                      last_space_run,
                      entry,
-@@ -4100,6 +4151,7 @@
+@@ -3936,6 +3998,8 @@
+     tab_stops: &[TabStop],
+     indent_left: f32,
+     max_width: f32,
++    // opencapt: the width of each line beside a float, `max_width` after them.
++    line_widths: &[f32],
+     indent_right: f32,
+     first_line_hanging: f32,
+     inline_image_names: &HashMap<usize, String>,
+@@ -4006,15 +4070,12 @@
+     let mut prev_last_char: Option<char> = None;
+     // Where the word the next glued run would continue starts in `all_chunks`.
+     let mut glued_from: Option<usize> = None;
+-    let line_max_at = |first: bool| {
+-        if first {
+-            max_width + first_line_hanging
+-        } else {
+-            max_width
+-        }
++    let line_max_at = |first: bool, line: usize| {
++        let width = line_widths.get(line).copied().unwrap_or(max_width);
++        if first { width + first_line_hanging } else { width }
+     };
+     for (seg_idx, (seg_runs, seg_indices, tab_run_before)) in segments.iter().enumerate() {
+-        let line_max = line_max_at(is_first_line);
++        let line_max = line_max_at(is_first_line, result_lines.len());
+         let line_indent = if is_first_line {
+             indent_left - first_line_hanging
+         } else {
+@@ -4100,6 +4161,7 @@
                  current_x,
              );
              let mut resolved_leader = stop.leader;
@@ -3263,7 +4014,7 @@
  
              // Explicit tab stops may legitimately target positions beyond the
              // paragraph's right indent — TOC entries are a common case where a
-@@ -4161,6 +4213,7 @@
+@@ -4161,6 +4223,7 @@
                      underline_line_end(line, cjk, &pending_spaces, text_end, pending_space_w);
                  }
                  soft = None;
@@ -3271,7 +4022,7 @@
                  tab_wrapped_line = true;
                  line_reach = 0.0;
                  current_x = 0.0;
-@@ -4181,6 +4234,16 @@
+@@ -4181,6 +4244,16 @@
                  prev_alignment = Some(stop.alignment);
              }
              drop_soft_hyphen(&mut all_chunks, soft);
@@ -3288,7 +4039,7 @@
              pending_space_w = 0.0;
              if stop.alignment != TabAlignment::Left {
                  line_reach = line_reach.max(effective_tab_target);
-@@ -4210,7 +4273,7 @@
+@@ -4210,7 +4283,7 @@
              // chunk so the underline decoration pass picks it up.
              if let Some(tab_run) = tab_run_before
                  && tab_run.underline
@@ -3297,7 +4048,7 @@
              {
                  // A tab alone on its line, only tabs and spaces up to
                  // its break or mark, underlines at its own size, not
-@@ -4244,8 +4307,8 @@
+@@ -4244,8 +4317,8 @@
                      tab_run.underline_color.or(tab_run.color),
                      tab_run.underline_style,
                      tab_run.border.clone(),
@@ -3308,7 +4059,22 @@
                  ));
              }
  
-@@ -4449,7 +4512,13 @@
+@@ -4341,8 +4414,13 @@
+                     // examples: a 420pt picture wraps after plain text with or
+                     // without an earlier tab in a 468pt column).
+                     let img_w = img.layout_size().0;
++                    // opencapt: the space before it was put after it.
++                    if pending_space_w > 0.0 {
++                        mark_space_after(&mut all_chunks);
++                    }
++                    current_x += std::mem::take(&mut pending_space_w);
+                     if current_x > 0.0
+-                        && current_x + img_w > line_max_at(is_first_line).max(line_reach)
++                        && current_x + img_w > line_max_at(is_first_line, result_lines.len()).max(line_reach)
+                     {
+                         wrap_tabbed_line(
+                             &mut result_lines,
+@@ -4449,7 +4527,13 @@
                      if !auto_gap {
                          mark_space_after(&mut all_chunks);
                      }
@@ -3323,6 +4089,69 @@
                          all_chunks.extend(space_underline(
                              pending_spaces.last().map(|s| s.run),
                              entry,
+@@ -4474,7 +4558,7 @@
+                     && !prev_last_char
+                         .zip(shown.chars().next())
+                         .is_some_and(|(a, b)| breaks_between(a, b));
+-                let cur_line_max = line_max_at(is_first_line);
++                let cur_line_max = line_max_at(is_first_line, result_lines.len());
+                 let word_x = current_x - soft.unwrap_or(0.0);
+                 let limit = cur_line_max.max(line_reach);
+                 let may_wrap = !all_chunks.is_empty() && !is_continuation;
+@@ -5610,7 +5694,7 @@
+             &fonts,
+             &stops,
+             0.0,
+-            400.0,
++            400.0, &[],
+             0.0,
+             0.0,
+             &HashMap::new(),
+@@ -5661,7 +5745,7 @@
+             &fonts,
+             &stops,
+             0.0,
+-            400.0,
++            400.0, &[],
+             0.0,
+             0.0,
+             &HashMap::new(),
+@@ -5718,7 +5802,7 @@
+             &fonts,
+             &stops,
+             0.0,
+-            400.0,
++            400.0, &[],
+             0.0,
+             0.0,
+             &HashMap::new(),
+@@ -5765,7 +5849,7 @@
+                 &fonts,
+                 &stops,
+                 0.0,
+-                77.0,
++                77.0, &[],
+                 0.0,
+                 0.0,
+                 &HashMap::new(),
+@@ -5806,7 +5890,7 @@
+             &fonts,
+             &[],
+             0.0,
+-            60.0,
++            60.0, &[],
+             0.0,
+             0.0,
+             &HashMap::new(),
+@@ -5852,7 +5936,7 @@
+                 &fonts,
+                 stops,
+                 0.0,
+-                100.0,
++                100.0, &[],
+                 0.0,
+                 0.0,
+                 &HashMap::new(),
 --- a/src/pdf/line_render.rs
 +++ b/src/pdf/line_render.rs
 @@ -2194,7 +2194,10 @@
@@ -3491,49 +4320,52 @@
                  &ctx,
 --- a/src/pdf/paragraph.rs
 +++ b/src/pdf/paragraph.rs
-@@ -142,6 +142,27 @@
+@@ -142,6 +142,30 @@
          .collect()
  }
  
 +/// How far the alignment of a paragraph moves the boxes that alone make its
-+/// line. With text or a canvas's pictures and lines beside them they stay.
++/// line. With text beside them they stay.
 +fn on_line_slack(para: &Paragraph, col_w: f32) -> f32 {
 +    let share = match para.alignment {
 +        crate::model::Alignment::Center => 0.5,
 +        crate::model::Alignment::Right => 1.0,
 +        _ => return 0.0,
 +    };
-+    if !super::line_sizing::is_text_empty(&para.runs)
-+        || para.floating_images.iter().any(|f| f.on_line)
-+        || para.connectors.iter().any(|c| c.on_line)
-+    {
++    if !super::line_sizing::is_text_empty(&para.runs) {
 +        return 0.0;
 +    }
 +    let boxes = para.textboxes.iter().filter(|tb| tb.on_line);
 +    let width = boxes
 +        .map(|tb| tb.h_position.offset_or_zero() + tb.width_pt)
 +        .fold(0.0, f32::max);
-+    (col_w - para.indent_left - para.indent_right - width).max(0.0) * share
++    (col_w - para.indent_left - para.indent_right - para.indent_first_line - width).max(0.0) * share
++}
++
++/// opencapt: where on its line an inline drawing starts; its boxes, pictures
++/// and lines go together.
++fn on_line_x(para: &Paragraph, col_w: f32) -> f32 {
++    para.indent_left + para.indent_first_line - para.indent_hanging + on_line_slack(para, col_w)
 +}
 +
  #[allow(clippy::too_many_arguments)]
  fn render_para_textbox(
      tb: &crate::model::Textbox,
-@@ -153,7 +174,12 @@
+@@ -153,7 +177,12 @@
      ctx: &RenderContext,
      pb: &mut PageBuilder,
  ) {
 -    let tb_x = col_x + if tb.on_line { para.indent_left } else { 0.0 };
 +    let tb_x = col_x
 +        + if tb.on_line {
-+            para.indent_left + on_line_slack(para, col_w)
++            on_line_x(para, col_w)
 +        } else {
 +            0.0
 +        };
      let page = pb.all_contents.len();
      // Each box renders into its own buffer; flush_page paints these behind or
      // above the page's text layer sorted by relativeHeight (Word's z-order for
-@@ -605,7 +631,17 @@
+@@ -605,7 +634,17 @@
      // it draws the picture there rather than where it now flows.
      // (anchor paragraph top, the zone's real top edge) once installed.
      let mut lookahead: Option<(f32, f32, usize)> = None;
@@ -3552,7 +4384,7 @@
          // The anchor paragraph may carry text of its own (case41 p6, annotation
          // #240): the anchor is its top either way. It may also sit up to three
          // paragraphs ahead: Word places the float from the paragraphs between
-@@ -2047,7 +2083,10 @@
+@@ -2047,7 +2086,10 @@
      // A frame in the flow never splits: `FlowFrame` has placed it, and it
      // runs past the bottom if it must (Word example, fixture
      // frame-moves-shared-tall: the next block opens the next page).
@@ -3564,9 +4396,59 @@
      let mut moved = false;
      while !in_flow_frame
          && (!at_page_top || lines.len() > 1)
+@@ -2280,6 +2322,7 @@
+                     col_x,
+                     col_w,
+                     text_width,
++                    on_line_x(para, col_w),
+                     split_anchor,
+                     &mut state.pb.behind_shapes,
+                     &mut state.pb.deferred_shapes,
+@@ -2476,6 +2519,7 @@
+                         rest_col_x,
+                         rest_col_w,
+                         text_width,
++                        on_line_x(para, col_w),
+                         anchor,
+                         &mut state.pb.behind_shapes,
+                         &mut state.pb.deferred_shapes,
+@@ -2920,6 +2964,7 @@
+         col_x,
+         col_w,
+         text_width,
++        on_line_x(para, col_w),
+         anchor,
+         &mut state.pb.behind_shapes,
+         &mut state.pb.deferred_shapes,
+@@ -3070,6 +3115,7 @@
+                 |(_, top)| top,
+             );
+         let (x, y) = positioning::connector_top_left(conn, sp, col_x, col_w, text_width, top);
++        let x = if conn.on_line { x + on_line_x(para, col_w) } else { x };
+         render_connector(conn, &mut shape_content, x, y);
+         state.pb.deferred_shapes.push((conn.z_index, shape_content));
+     }
 --- a/src/pdf/positioning.rs
 +++ b/src/pdf/positioning.rs
-@@ -391,6 +391,9 @@
+@@ -204,6 +204,8 @@
+     col_x: f32,
+     col_w: f32,
+     text_width: f32,
++    // opencapt: where on its line an inline drawing starts.
++    line_x: f32,
+     anchor: super::ParaAnchor,
+     behind: &mut Vec<(u32, Content)>,
+     front: &mut Vec<(u32, Content)>,
+@@ -219,7 +221,7 @@
+             pdf_names,
+             effect_pdf_names,
+             sp,
+-            col_x,
++            if fi.on_line { col_x + line_x } else { col_x },
+             col_w,
+             text_width,
+             anchor,
+@@ -391,6 +393,9 @@
      content.save_state();
      stroke_rgb(content, conn.stroke_color);
      content.set_line_width(conn.stroke_width);
@@ -3576,7 +4458,7 @@
  
      match &conn.connector_type {
          ConnectorType::Line { flip_h, flip_v } => {
-@@ -413,6 +416,7 @@
+@@ -413,6 +418,7 @@
                  content.line_to(x1 - ux * tail_cut, y1 - uy * tail_cut);
                  content.stroke();
              }
@@ -3584,7 +4466,7 @@
              draw_line_end(
                  content,
                  (x0, y0),
-@@ -516,7 +520,7 @@
+@@ -516,7 +522,7 @@
      w / 2.0 / sin
  }
  
@@ -3674,6 +4556,15 @@
              (h - ecm.top - ecm.bottom).max(0.0)
          }
          _ => 10000.0,
+@@ -990,7 +990,7 @@
+                                             ctx.fonts,
+                                             &para.tab_stops,
+                                             para.indent_left,
+-                                            para_text_w,
++                                            para_text_w, &[],
+                                             para.indent_right,
+                                             hanging,
+                                             &inline_images,
 --- a/src/pdf/table.rs
 +++ b/src/pdf/table.rs
 @@ -665,13 +665,26 @@
