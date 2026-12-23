@@ -10,10 +10,14 @@
 package topdf
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 
 	"github.com/itsgiahung/OpenCAPT/internal/cfb"
 	"github.com/itsgiahung/OpenCAPT/internal/docxpdf"
@@ -67,6 +71,9 @@ func wrap(err error) error {
 // Unicode (.VnTime, VNI-Times). Convert reads it without them, Office and
 // LibreOffice do not. The name alone says little: many templates still have it.
 func OldVietnamese(ctx context.Context, file []byte) bool {
+	if !namesOldFont(file) { // most files, and reading one takes a while
+		return false
+	}
 	docx, err := toDocx(ctx, file)
 	if err != nil {
 		return false
@@ -84,13 +91,41 @@ func OldVietnamese(ctx context.Context, file []byte) bool {
 				switch {
 				case r >= 0xA1 && r <= 0xFF:
 					old++
-				case r >= 0x1EA0 && r <= 0x1EF9:
+				case r >= 0x1EA0 && r <= 0x1EF9, strings.ContainsRune("ăĂđĐơƠưƯ", r):
 					unicode++
 				}
 			}
 		}
 	}
 	return named && old > 3*unicode
+}
+
+// namesOldFont looks for the name of such a font anywhere in a file.
+func namesOldFont(file []byte) bool {
+	names := [][]byte{[]byte(".Vn"), []byte("VNI-"), []byte(".\x00V\x00n\x00"), []byte("V\x00N\x00I\x00-\x00")}
+	has := func(b []byte) bool {
+		return slices.ContainsFunc(names, func(name []byte) bool { return bytes.Contains(b, name) })
+	}
+	z, err := zip.NewReader(bytes.NewReader(file), int64(len(file)))
+	if err != nil {
+		return has(file)
+	}
+	budget := int64(64 << 20)
+	for _, f := range z.File {
+		if !strings.HasSuffix(f.Name, ".xml") {
+			continue
+		}
+		r, err := f.Open()
+		if err != nil {
+			continue
+		}
+		text, _ := io.ReadAll(io.LimitReader(r, budget))
+		r.Close()
+		if budget -= int64(len(text)); has(text) {
+			return true
+		}
+	}
+	return false
 }
 
 // toDocx gives more than one document for a big workbook.
