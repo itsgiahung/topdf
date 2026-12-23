@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/itsgiahung/OpenCAPT/topdf"
+	"github.com/itsgiahung/topdf"
 )
 
 func ExampleConvert() {

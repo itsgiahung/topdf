@@ -1,0 +1,19 @@
+topdf
+Copyright 2026 itsgiahung
+
+Licensed under the Apache License, Version 2.0: see LICENSE.
+
+This work contains parts of others, under their own licences:
+
+- docxide-pdf 0.23.3 by its authors (Apache-2.0, https://github.com/sverrejb/docxide-pdf),
+  CHANGED for topdf and compiled to WebAssembly: internal/docxpdf/docxide.wasm.gz.
+  The changes are internal/docxpdf/wasm/docxide.patch.
+- roxmltree 0.21.3 (MIT OR Apache-2.0), changed: internal/docxpdf/wasm/roxmltree.patch.
+- The other Rust libraries in that file: internal/docxpdf/wasm/LICENSES.txt.
+- internal/msxls is translated from xls2xlsx and internal/msppt from ppt2pptx,
+  both by HuiTurn (MIT): internal/msxls/LICENSE-xls2xlsx, internal/msppt/LICENSE-ppt2pptx.
+- Sample files of Apache POI (Apache-2.0), only for tests: internal/msxls/testdata/NOTICE.
+
+Programs made with topdf also contain the Go modules named in go.mod, and with
+them the fonts Liberation and Carlito (SIL Open Font License 1.1). All licence
+texts together: THIRD_PARTY_LICENSES.txt.

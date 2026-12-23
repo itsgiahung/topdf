@@ -1,0 +1,3809 @@
+--- a/src/docx/chartex.rs
++++ b/src/docx/chartex.rs
+@@ -29,13 +29,17 @@
+     let n: usize = lvl
+         .attribute("ptCount")
+         .and_then(|v| v.parse().ok())
+-        .unwrap_or(0);
++        .unwrap_or(0)
++        .min(super::charts::MOST_POINTS);
+     let mut out = vec![String::new(); n];
+     for pt in cx_all(lvl, "pt") {
+         let idx: usize = pt
+             .attribute("idx")
+             .and_then(|v| v.parse().ok())
+             .unwrap_or(0);
++        if idx >= super::charts::MOST_POINTS {
++            continue;
++        }
+         if idx >= out.len() {
+             out.resize(idx + 1, String::new());
+         }
+@@ -278,7 +282,11 @@
+             ..Default::default()
+         }],
+         cat_axis: Some(ChartAxis {
++            labelled: true,
++            limits: (None, None, None),
+             labels,
++            format: None,
++            title: None,
+             gridline_color: None,
+             line_color: None,
+         }),
+@@ -287,12 +295,17 @@
+         gap_width_pct,
+         plot_border_color: None,
+         accent_colors,
++        second: None,
+         val_format_code: None,
+         title: cx(chart, "title")
+             .and_then(|t| cx(t, "tx"))
+             .map(text_of)
+             .filter(|t| !t.is_empty()),
+         show_values,
++        title_look: Default::default(),
++        ink: [0; 3],
++        sizes: Default::default(),
++        slice_labels: Default::default(),
+         data_table: false,
+         frame: Some(CHARTEX_GRID),
+         view_3d: None,
+--- a/src/docx/charts.rs
++++ b/src/docx/charts.rs
+@@ -2,8 +2,8 @@
+ use std::io::{Read, Seek};
+ 
+ use crate::model::{
+-    BarGrouping, BarShape, Chart, ChartAxis, ChartLegend, ChartSeries, ChartType, InlineChart,
+-    LegendPosition, MarkerSymbol, View3D,
++    BarGrouping, BarShape, Chart, ChartAxis, ChartLegend, ChartSeries, ChartTitleLook, ChartType,
++    InlineChart, LegendPosition, MarkerSymbol, SliceLabels, View3D,
+ };
+ 
+ use super::{
+@@ -32,6 +32,9 @@
+     extract_srgb_fill(ln, theme)
+ }
+ 
++/// Of a series: more are damage, and each takes room up to its number.
++pub(super) const MOST_POINTS: usize = 100_000;
++
+ fn collect_indexed_pts<T: Clone>(
+     cache_node: roxmltree::Node,
+     default: T,
+@@ -39,7 +42,7 @@
+ ) -> Vec<T> {
+     let pts: Vec<(usize, T)> = chart_children(cache_node, "pt")
+         .filter_map(|pt| {
+-            let idx = pt.attribute("idx")?.parse::<usize>().ok()?;
++            let idx = pt.attribute("idx")?.parse::<usize>().ok().filter(|&i| i < MOST_POINTS)?;
+             let v = extract(pt)?;
+             Some((idx, v))
+         })
+@@ -52,10 +55,22 @@
+     values
+ }
+ 
++/// The numbers of a `c:val` or `c:cat`, from cells or written out.
++fn num_points<'a>(node: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
++    chart_child(node, "numLit").or_else(|| chart_child(chart_child(node, "numRef")?, "numCache"))
++}
++
++fn str_points<'a>(node: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
++    chart_child(node, "strLit")
++        .or_else(|| chart_child(chart_child(node, "strRef")?, "strCache"))
++        .or_else(|| {
++            let levels = chart_child(chart_child(node, "multiLvlStrRef")?, "multiLvlStrCache")?;
++            chart_child(levels, "lvl")
++        })
++}
++
+ fn parse_num_cache(parent: roxmltree::Node, child_name: &str) -> (Vec<f32>, Option<String>) {
+-    let num_cache = chart_child(parent, child_name)
+-        .and_then(|c| chart_child(c, "numRef"))
+-        .and_then(|nr| chart_child(nr, "numCache"));
++    let num_cache = chart_child(parent, child_name).and_then(num_points);
+     let Some(num_cache) = num_cache else {
+         return (Vec::new(), None);
+     };
+@@ -70,17 +85,66 @@
+ }
+ 
+ fn parse_str_cache(container: Option<roxmltree::Node>) -> Vec<String> {
+-    let str_cache = container
+-        .and_then(|c| chart_child(c, "strRef"))
+-        .and_then(|sr| chart_child(sr, "strCache"));
+-    let Some(str_cache) = str_cache else {
+-        return Vec::new();
++    let Some(str_cache) = container.and_then(str_points) else {
++        // Numbers, such as years, name the categories too.
++        let Some(numbers) = container.and_then(num_points) else {
++            return Vec::new();
++        };
++        let format = chart_child(numbers, "formatCode").and_then(|n| n.text());
++        return collect_indexed_pts(numbers, String::new(), |pt| {
++            let text = chart_child(pt, "v")?.text()?;
++            let date = format.zip(text.parse::<f64>().ok());
++            Some(date.and_then(|(f, v)| date_text(v, f)).unwrap_or_else(|| text.to_string()))
++        });
+     };
+     collect_indexed_pts(str_cache, String::new(), |pt| {
+         chart_child(pt, "v")?.text().map(str::to_string)
+     })
+ }
+ 
++/// A day of Excel's calendar as a format such as `dd/mm/yyyy` writes it.
++fn date_text(day: f64, format: &str) -> Option<String> {
++    let format = format.split(';').next()?.to_ascii_lowercase();
++    if !(61.0..2_958_466.0).contains(&day) || !format.contains(['d', 'y']) || format.contains('0') {
++        return None;
++    }
++    // Days since 0000-03-01; Howard Hinnant's civil_from_days.
++    let z = day as i64 - 25_569 + 719_468;
++    let (era, doe) = (z / 146_097, z % 146_097);
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
++    let y = yoe + era * 400 + i64::from(m <= 2);
++    const MONTHS: [&str; 12] = [
++        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
++    ];
++    let mut out = String::new();
++    let mut rest = format.as_str();
++    while let Some(c) = rest.chars().next() {
++        let n = rest.chars().take_while(|x| *x == c).count();
++        let run = n * c.len_utf8();
++        match (c, n) {
++            ('[', _) => {
++                rest = rest.split_once(']')?.1;
++                continue;
++            }
++            ('d', 1) => out += &d.to_string(),
++            ('d', _) => out += &format!("{d:02}"),
++            ('m', 1) => out += &m.to_string(),
++            ('m', 2) => out += &format!("{m:02}"),
++            ('m', _) => out += MONTHS[m as usize - 1],
++            ('y', 1 | 2) => out += &format!("{:02}", y % 100),
++            ('y', _) => out += &y.to_string(),
++            ('h' | 's', _) => return None,
++            ('"' | '\\' | '@' | '_' | '*', _) => {}
++            _ => out += &rest[..run],
++        }
++        rest = &rest[run..];
++    }
++    Some(out)
++}
++
+ fn parse_marker_symbol(val: &str) -> Option<MarkerSymbol> {
+     match val {
+         "circle" => Some(MarkerSymbol::Circle),
+@@ -102,10 +166,9 @@
+     theme: &ThemeFonts,
+ ) -> (ChartSeries, Vec<String>, Option<String>) {
+     let label = chart_child(ser_node, "tx")
+-        .and_then(|tx| chart_child(tx, "strRef"))
+-        .and_then(|sr| chart_child(sr, "strCache"))
+-        .and_then(|cache| chart_child(cache, "pt"))
+-        .and_then(|pt| chart_child(pt, "v"))
++        .and_then(|tx| {
++            chart_child(tx, "v").or_else(|| chart_child(chart_child(str_points(tx)?, "pt")?, "v"))
++        })
+         .and_then(|v| v.text())
+         .unwrap_or("")
+         .to_string();
+@@ -165,13 +228,19 @@
+                 .and_then(|v| v.parse().ok()),
+             marker_color: marker_sp_pr.and_then(|s| extract_srgb_fill(s, theme)),
+             marker_line_width: ln_width(marker_sp_pr),
++            smooth: chart_child(ser_node, "smooth")
++                .is_some_and(|n| n.attribute("val") != Some("0") && n.attribute("val") != Some("false")),
++            joined: false,
++            over: false,
++            apart: false,
+         },
+         cat_labels,
+         val_fmt,
+     )
+ }
+ 
+-fn parse_axis(ax_node: roxmltree::Node, theme: &ThemeFonts) -> ChartAxis {
++/// `source` is the format of the numbers the axis measures.
++fn parse_axis(ax_node: roxmltree::Node, theme: &ThemeFonts, source: Option<&String>) -> ChartAxis {
+     // Lines with no `c:spPr` of their own draw black (the probes' 2-D and
+     // 3-D charts, torture_test).
+     const UNSTYLED: [u8; 3] = [0, 0, 0];
+@@ -179,16 +248,64 @@
+         chart_child(gl, "spPr").map_or(Some(UNSTYLED), |s| extract_line_color(s, theme))
+     });
+ 
+-    let line_color =
+-        chart_child(ax_node, "spPr").map_or(Some(UNSTYLED), |s| extract_line_color(s, theme));
++    // A deleted axis keeps its gridlines and scale; its line and labels go.
++    let deleted = chart_child(ax_node, "delete")
++        .is_some_and(|d| !matches!(d.attribute("val"), Some("0" | "false")));
++    let line = chart_child(ax_node, "spPr").filter(|s| dml_child(*s, "ln").is_some());
++    let line_color = line
++        .map_or(Some(UNSTYLED), |s| extract_line_color(s, theme))
++        .filter(|_| !deleted);
+ 
++    let number = |node: Option<roxmltree::Node>, name| {
++        node.and_then(|n| chart_attr(n, name))
++            .and_then(|v| v.parse::<f32>().ok())
++            .filter(|v| v.is_finite())
++    };
++    let scaling = chart_child(ax_node, "scaling");
+     ChartAxis {
++        limits: (
++            number(scaling, "min"),
++            number(scaling, "max"),
++            number(Some(ax_node), "majorUnit"),
++        ),
+         labels: Vec::new(),
++        labelled: !deleted && chart_attr(ax_node, "tickLblPos") != Some("none"),
++        format: axis_format(ax_node, source),
++        title: chart_child(ax_node, "title").filter(|_| !deleted).and_then(|t| {
++            let pr = |name| t.descendants().find(|n| n.has_tag_name((DML_NS, name)));
++            let size = ["rPr", "defRPr"].iter().find_map(|n| pr(n)?.attribute("sz")?.parse().ok());
++            let color = ["rPr", "defRPr"].iter().find_map(|n| extract_srgb_fill(pr(n)?, theme));
++            let size = size.map_or(10.0, |s: f32| (s / 100.0).clamp(4.0, 72.0));
++            title_text(t).map(|text| (text, size, color.unwrap_or_default()))
++        }),
+         gridline_color,
+         line_color,
+     }
+ }
+ 
++fn axis_format(ax_node: roxmltree::Node, source: Option<&String>) -> Option<String> {
++    let format = chart_child(ax_node, "numFmt");
++    let own = format.and_then(|n| n.attribute("formatCode")).map(str::to_string);
++    let linked = format.is_none_or(|n| !matches!(n.attribute("sourceLinked"), Some("0" | "false")));
++    let code = if linked { source.cloned().or(own) } else { own };
++    code.filter(|c| c != "General")
++}
++
++fn title_text(title: roxmltree::Node) -> Option<String> {
++    let mut text = String::new();
++    for p in title.descendants().filter(|n| n.has_tag_name((DML_NS, "p"))) {
++        if !text.is_empty() {
++            text.push(' ');
++        }
++        text.extend((p.descendants().filter(|n| n.has_tag_name((DML_NS, "t")))).filter_map(|n| n.text()));
++    }
++    if text.is_empty() {
++        let cells = chart_child(title, "tx").and_then(str_points)?;
++        text = chart_child(chart_child(cells, "pt")?, "v")?.text()?.to_string();
++    }
++    Some(text).filter(|t| !t.trim().is_empty())
++}
++
+ /// `legendPos` (charts) and `pos` (chartEx) share the codes; only the default differs.
+ pub(super) fn legend_position(code: Option<&str>, default: LegendPosition) -> LegendPosition {
+     match code {
+@@ -227,7 +344,11 @@
+         }
+     } else if !cat_labels.is_empty() {
+         *cat_axis = Some(ChartAxis {
++            limits: (None, None, None),
+             labels: cat_labels,
++            labelled: true,
++            format: None,
++            title: None,
+             gridline_color: None,
+             line_color: None,
+         });
+@@ -246,28 +367,108 @@
+ 
+     let (type_node, chart_type, gap_width_pct) = detect_chart_type(plot_area)?;
+ 
+-    let (series_list, cat_labels, val_format_code) = collect_series(type_node, theme);
++    let mut second = None;
++    let (mut series_list, cat_labels, val_format_code) = collect_series(type_node, theme);
++    // Stacked areas and lines are drawn at their running sums.
++    let grouping = chart_attr(type_node, "grouping").unwrap_or("");
++    let summed = matches!(chart_type, ChartType::Area { .. } | ChartType::Line);
++    let shares = summed && grouping == "percentStacked";
++    if shares || summed && grouping == "stacked" {
++        let n = series_list.iter().map(|s| s.values.len()).max().unwrap_or(0);
++        let mut sums = vec![0.0f32; n];
++        for series in &mut series_list {
++            series.values.resize(n, 0.0);
++            for (sum, v) in sums.iter_mut().zip(&mut series.values) {
++                *sum += if shares { v.abs() } else { *v };
++                *v = *sum;
++            }
++        }
++        for series in series_list.iter_mut().filter(|_| shares) {
++            for (sum, v) in sums.iter().zip(&mut series.values) {
++                *v /= if *sum > 0.0 { *sum } else { 1.0 };
++            }
++        }
++    }
++    match chart_type {
++        ChartType::Scatter => {
++            let line = |n| {
++                chart_child(n, "spPr")
++                    .and_then(|s| dml_child(s, "ln"))
++                    .map(|ln| dml_child(ln, "noFill").is_none())
++            };
++            let usual = !matches!(chart_attr(type_node, "scatterStyle"), Some("marker" | "none"));
++            for (series, node) in series_list.iter_mut().zip(chart_children(type_node, "ser")) {
++                series.joined = line(node).unwrap_or(usual);
++            }
++        }
++        // Lines over bars, or lines on two axes.
++        ChartType::Bar {
++            horizontal: false, ..
++        }
++        | ChartType::Area { .. }
++        | ChartType::Line => {
++            let axes = |n| -> Vec<_> {
++                chart_children(n, "axId")
++                    .filter_map(|a| a.attribute("val"))
++                    .collect()
++            };
++            for node in chart_children(plot_area, "lineChart").filter(|n| *n != type_node) {
++                let apart = axes(node) != axes(type_node);
++                let (lines, _, format) = collect_series(node, theme);
++                if apart && second.is_none() {
++                    second = chart_children(plot_area, "valAx")
++                        .find(|a| chart_attr(*a, "axId").is_some_and(|id| axes(node).contains(&id)))
++                        .map(|a| {
++                            let axis = parse_axis(a, theme, format.as_ref());
++                            let format = axis.format.clone();
++                            (axis, format)
++                        });
++                }
++                for mut series in lines {
++                    series.over = true;
++                    series.apart = apart;
++                    series_list.push(series);
++                }
++            }
++        }
++        _ => {}
++    }
+ 
+     // Scatter/bubble have two valAx; use first as cat_axis, second as val_axis
+-    let (mut cat_axis, val_axis) = if matches!(chart_type, ChartType::Scatter | ChartType::Bubble) {
++    let source = val_format_code.as_ref();
++    let (mut cat_axis, mut val_axis) = if matches!(chart_type, ChartType::Scatter | ChartType::Bubble) {
+         let val_axes: Vec<_> = chart_children(plot_area, "valAx")
+-            .map(|a| parse_axis(a, theme))
++            .map(|a| parse_axis(a, theme, source))
+             .collect();
+         (val_axes.first().cloned(), val_axes.get(1).cloned())
+     } else {
+         (
+-            chart_child(plot_area, "catAx").map(|a| parse_axis(a, theme)),
+-            chart_child(plot_area, "valAx").map(|a| parse_axis(a, theme)),
++            chart_child(plot_area, "catAx")
++                .or_else(|| chart_child(plot_area, "dateAx"))
++                .map(|a| parse_axis(a, theme, None)),
++            chart_child(plot_area, "valAx").map(|a| parse_axis(a, theme, source)),
+         )
+     };
++    if let Some(axis) = val_axis.as_mut().filter(|_| shares) {
++        let (low, high, step) = axis.limits;
++        axis.limits = (low, high.or(Some(1.0)), step.or(Some(0.1)));
++        axis.format = Some("0%".to_string());
++    }
+ 
+     assign_cat_labels(&mut cat_axis, cat_labels);
+ 
++    let accent_colors = if matches!(chart_type, ChartType::Pie | ChartType::Doughnut { .. }) {
++        slice_colors(type_node, &series_list, accent_colors, theme)
++    } else {
++        accent_colors
++    };
++
+     Some(Chart {
+         chart_type,
+         series: series_list,
+         cat_axis,
+         val_axis,
++        second,
+         legend: chart_child(chart_node, "legend").map(|legend| ChartLegend {
+             position: legend_position(chart_attr(legend, "legendPos"), LegendPosition::Right),
+         }),
+@@ -278,13 +479,20 @@
+         val_format_code,
+         title: chart_child(chart_node, "title")
+             .filter(|_| chart_attr(chart_node, "autoTitleDeleted") != Some("1"))
+-            .map(|t| {
+-                t.descendants()
+-                    .filter(|n| n.has_tag_name((DML_NS, "t")))
+-                    .filter_map(|n| n.text())
+-                    .collect::<String>()
++            .and_then(title_text),
++        title_look: title_look(chart_node, theme),
++        // shortcut: one colour for axes and legend; the first that says one.
++        ink: [chart_child(plot_area, "valAx"), chart_child(plot_area, "catAx")]
++            .into_iter()
++            .chain([chart_child(chart_node, "legend"), Some(chart_space)])
++            .flatten()
++            .find_map(|n| {
++                let mut look = chart_child(n, "txPr")?.descendants();
++                extract_srgb_fill(look.find(|n| n.has_tag_name((DML_NS, "defRPr")))?, theme)
+             })
+-            .filter(|t| !t.is_empty()),
++            .unwrap_or_default(),
++        sizes: text_sizes(chart_space, chart_node, plot_area, type_node),
++        slice_labels: slice_labels(type_node, theme),
+         show_values: type_node
+             .descendants()
+             .filter(|n| n.has_tag_name((CHART_NS, "dLbls")))
+@@ -302,6 +510,112 @@
+     })
+ }
+ 
++/// The colour of every slice: its own `c:dPt`, else the series' when
++/// `c:varyColors` is off, else the accents in turn.
++fn slice_colors(
++    type_node: roxmltree::Node,
++    series: &[ChartSeries],
++    accents: Vec<[u8; 3]>,
++    theme: &ThemeFonts,
++) -> Vec<[u8; 3]> {
++    let (Some(ser), Some(first)) = (chart_child(type_node, "ser"), series.first()) else {
++        return accents;
++    };
++    let mut colors = accents;
++    if matches!(chart_attr(type_node, "varyColors"), Some("0" | "false")) {
++        colors = first.color.into_iter().collect();
++    }
++    let mut out: Vec<[u8; 3]> = colors.into_iter().cycle().take(first.values.len()).collect();
++    for point in chart_children(ser, "dPt") {
++        let fill = chart_child(point, "spPr").and_then(|s| extract_srgb_fill(s, theme));
++        let at = chart_attr(point, "idx").and_then(|i| i.parse::<usize>().ok());
++        if let (Some(rgb), Some(slot)) = (fill, at.and_then(|i| out.get_mut(i))) {
++            *slot = rgb;
++        }
++    }
++    out
++}
++
++/// The sizes of the text: each part's own `c:txPr`, else the chart's.
++/// ponytail: one size for all axes, the first that names one.
++fn text_sizes(
++    space: roxmltree::Node,
++    chart: roxmltree::Node,
++    plot: roxmltree::Node,
++    kind: roxmltree::Node,
++) -> crate::model::ChartTextSizes {
++    let size = |n: Option<roxmltree::Node>| {
++        let pr = chart_child(n?, "txPr")?
++            .descendants()
++            .find(|n| n.has_tag_name((DML_NS, "defRPr")))?;
++        let size: f32 = pr.attribute("sz")?.parse().ok()?;
++        Some((size / 100.0).clamp(4.0, 72.0))
++    };
++    let base = size(Some(space)).unwrap_or(10.0);
++    crate::model::ChartTextSizes {
++        axis: size(chart_child(plot, "catAx"))
++            .or_else(|| size(chart_child(plot, "valAx")))
++            .unwrap_or(base),
++        legend: size(chart_child(chart, "legend")).unwrap_or(base),
++        labels: kind
++            .descendants()
++            .filter(|n| n.has_tag_name((CHART_NS, "dLbls")))
++            .find_map(|n| size(Some(n)))
++            .unwrap_or(base),
++    }
++}
++
++fn title_look(chart_node: roxmltree::Node, theme: &ThemeFonts) -> ChartTitleLook {
++    let mut look = ChartTitleLook::default();
++    let Some(title) = chart_child(chart_node, "title") else {
++        return look;
++    };
++    // The first run's properties win over the paragraph's.
++    for name in ["defRPr", "rPr"] {
++        let Some(pr) = title.descendants().find(|n| n.has_tag_name((DML_NS, name))) else {
++            continue;
++        };
++        if let Some(size) = pr.attribute("sz").and_then(|v| v.parse::<f32>().ok()) {
++            look.size = (size / 100.0).clamp(4.0, 72.0);
++        }
++        if let Some(b) = pr.attribute("b") {
++            look.bold = b == "1" || b == "true";
++        }
++        if let Some(rgb) = extract_srgb_fill(pr, theme) {
++            look.color = rgb;
++        }
++        match dml_child(pr, "latin").and_then(|n| n.attribute("typeface")) {
++            Some("+mn-lt") => look.face = theme.minor.clone(),
++            Some("+mj-lt") => look.face = theme.major.clone(),
++            Some(face) if !face.is_empty() && !face.starts_with('+') => look.face = face.to_string(),
++            _ => {}
++        }
++    }
++    look
++}
++
++fn slice_labels(type_node: roxmltree::Node, theme: &ThemeFonts) -> SliceLabels {
++    let mut out = SliceLabels::default();
++    for labels in type_node
++        .descendants()
++        .filter(|n| n.has_tag_name((CHART_NS, "dLbls")))
++    {
++        out.names |= chart_attr(labels, "showCatName") == Some("1");
++        if chart_attr(labels, "showPercent") == Some("1") {
++            let format = chart_child(labels, "numFmt").and_then(|n| n.attribute("formatCode"));
++            out.percent = Some(format.filter(|f| f.contains('%')).unwrap_or("0%").to_string());
++        }
++        out.outside |= chart_attr(labels, "dLblPos") == Some("outEnd");
++        if let Some(rgb) = chart_child(labels, "txPr")
++            .and_then(|t| t.descendants().find(|n| n.has_tag_name((DML_NS, "defRPr"))))
++            .and_then(|pr| extract_srgb_fill(pr, theme))
++        {
++            out.color = rgb;
++        }
++    }
++    out
++}
++
+ /// The spec's defaults: rotX 15, rotY 20, depthPercent 100, gapDepth 150.
+ fn parse_view_3d(
+     chart_node: roxmltree::Node,
+@@ -377,12 +691,16 @@
+         ("line3DChart", ChartType::Line),
+         ("pieChart", ChartType::Pie),
+         ("pie3DChart", ChartType::Pie),
+-        ("areaChart", ChartType::Area),
+-        ("area3DChart", ChartType::Area),
+         ("radarChart", ChartType::Radar),
+         ("scatterChart", ChartType::Scatter),
+         ("bubbleChart", ChartType::Bubble),
+     ];
++    for element in ["areaChart", "area3DChart"] {
++        if let Some(n) = chart_child(plot_area, element) {
++            let stacked = matches!(chart_attr(n, "grouping"), Some("stacked" | "percentStacked"));
++            return Some((n, ChartType::Area { stacked }, default_gap));
++        }
++    }
+     for &(element, ref chart_type) in simple_types {
+         if let Some(n) = chart_child(plot_area, element) {
+             return Some((n, chart_type.clone(), default_gap));
+@@ -404,7 +722,7 @@
+         .filter_map(|i| theme.colors.get(&format!("accent{i}")).copied())
+         .collect();
+     let part = part_path(rels.get(r_id)?);
+-    let xml_content = read_zip_text(zip, &part)?;
++    let xml_content = crate::fonts::vietnamese::chart(read_zip_text(zip, &part)?);
+     let chart = if xml_content.contains(super::chartex::CHARTEX_NS) {
+         let style = super::relationships::related_part(zip, &part, "chartStyle")
+             .and_then(|p| read_zip_text(zip, &p));
+--- a/src/docx/emf.rs
++++ b/src/docx/emf.rs
+@@ -79,10 +79,10 @@
+     SetViewportOrgEx(i32, i32),
+     MoveToEx(i32, i32),
+     LineTo(i32, i32),
+-    /// Cubic Bezier in 16-bit point form, continuing from the current point.
++    /// Cubic Bezier, 16- or 32-bit, continuing from the current point.
+     /// Coordinates are flat triples `(ctl1, ctl2, end)`.
+-    PolyBezierTo16(Vec<(i16, i16)>),
+-    PolyLineTo16(Vec<(i16, i16)>),
++    PolyBezierTo(Vec<(i32, i32)>),
++    PolyLineTo(Vec<(i32, i32)>),
+     /// EMR_POLYGON / POLYLINE / POLYPOLYGON / POLYPOLYLINE, 16- or 32-bit:
+     /// figures that do not use or move the current point.
+     Poly {
+@@ -256,11 +256,11 @@
+         12 => xy(SetViewportOrgEx),
+         27 => xy(MoveToEx),
+         54 => xy(LineTo),
+-        88 => decode_polybezier16(payload)
+-            .map(PolyBezierTo16)
++        5 | 88 => decode_poly(payload, false, rec_type == 88)
++            .map(|mut polys| PolyBezierTo(polys.remove(0)))
+             .unwrap_or(Skip),
+-        89 => decode_polybezier16(payload)
+-            .map(PolyLineTo16)
++        6 | 89 => decode_poly(payload, false, rec_type == 89)
++            .map(|mut polys| PolyLineTo(polys.remove(0)))
+             .unwrap_or(Skip),
+         3 | 4 | 86 | 87 => decode_poly(payload, false, matches!(rec_type, 86 | 87))
+             .map(|polys| Poly {
+@@ -362,14 +362,6 @@
+     Some(polys)
+ }
+ 
+-fn decode_polybezier16(payload: &[u8]) -> Option<Vec<(i16, i16)>> {
+-    // Payload: bounds RectL (16 bytes), count u32, then `count` POINTS (2x i16 each).
+-    let count = le_u32(payload, 16)? as usize;
+-    (0..count)
+-        .map(|k| Some((le_i16(payload, 20 + 4 * k)?, le_i16(payload, 22 + 4 * k)?)))
+-        .collect()
+-}
+-
+ /// EMF COLORREF packs color as 0x00BBGGRR.
+ fn colorref(v: u32) -> [u8; 3] {
+     [
+--- a/src/docx/group.rs
++++ b/src/docx/group.rs
+@@ -20,7 +20,7 @@
+ use super::media::read_image_from_zip;
+ use super::textbox::{find_sp_pr, is_connector_wsp, parse_connector_shape_node, parse_wsp_shape};
+ use super::vml_object::{vml_frame_fill_image, vml_imagedata_props, vml_off, vml_z_order};
+-use super::vml_shape::{parse_vml_box_style, parse_vml_line, vml_style_prop};
++use super::vml_shape::{parse_vml_box_style, parse_vml_line, vml_line_box, vml_style_prop};
+ use super::{
+     PIC_NS, ParseContext, REL_NS, VML_NS, WPC_NS, WPG_NS, WPS_NS, dml, emu_attr, parse_pt,
+ };
+@@ -506,6 +506,7 @@
+     let y = number("top") + number("margin-top");
+     let w = number("width");
+     let h = number("height");
++    let [x, y, w, h] = vml_line_box(node).unwrap_or([x, y, w, h]);
+     if ![x, y, w, h].iter().all(|v| v.is_finite()) || w < 0.0 || h < 0.0 {
+         return;
+     }
+@@ -537,7 +538,7 @@
+         for child in node.children().filter(|n| n.is_element()) {
+             walk_vml_group(child, t, base, depth + 1, ctx, out);
+         }
+-    } else if node.has_tag_name((VML_NS, "shape")) || node.has_tag_name((VML_NS, "rect")) {
++    } else if ["shape", "rect", "line"].iter().any(|n| node.has_tag_name((VML_NS, *n))) {
+         let (x, y) = parent.apply(x, y);
+         let (w, h) = parent.scale(w, h);
+         if let Some(mut conn) = parse_vml_line(node) {
+@@ -600,6 +601,7 @@
+             preset: None,
+             adjustments: Vec::new(),
+             custom: Some(custom),
++            ends: Default::default(),
+         },
+         fill,
+         stroke_color: stroked.then_some(stroke_color),
+--- a/src/docx/images.rs
++++ b/src/docx/images.rs
+@@ -138,7 +138,11 @@
+     if wsp.descendants().any(|n| n.has_tag_name((WPS_NS, "txbx"))) {
+         return None;
+     }
+-    let mut img = shape_picture_fill(super::textbox::find_sp_pr(wsp)?, ctx, display_w, display_h)?;
++    let sp_pr = super::textbox::find_sp_pr(wsp)?;
++    if super::textbox::shape_flip(Some(sp_pr)) != [false; 2] {
++        return None; // stays a shape, which can be mirrored
++    }
++    let mut img = shape_picture_fill(sp_pr, ctx, display_w, display_h)?;
+     apply_pic_props(&mut img, container, ctx.theme);
+     Some(img)
+ }
+--- a/src/docx/mod.rs
++++ b/src/docx/mod.rs
+@@ -360,7 +360,7 @@
+     let width_pt = node
+         .attribute((WML_NS, "sz"))
+         .and_then(|v| v.parse::<f32>().ok())
+-        .map(|v| v / 8.0)
++        .map(|v| v.max(0.0).min(1584.0) / 8.0)
+         .unwrap_or(0.5);
+     let space_pt = node
+         .attribute((WML_NS, "space"))
+@@ -461,7 +461,7 @@
+     let width = n
+         .attribute((WML_NS, "sz"))
+         .and_then(|v| v.parse::<f32>().ok())
+-        .map(|v| v / 8.0)
++        .map(|v| v.max(0.0).min(1584.0) / 8.0)
+         .unwrap_or(0.5);
+     let color = n.attribute((WML_NS, "color")).and_then(parse_hex_color);
+     CellBorder::visible(color, width, border_style(val))
+@@ -956,9 +956,30 @@
+ ) -> Option<String> {
+     let mut content = String::new();
+     zip.by_name(name).ok()?.read_to_string(&mut content).ok()?;
++    if too_deep(&content) {
++        return None;
++    }
+     Some(join_split_run_properties(strict_to_transitional(content)))
+ }
+ 
++/// Elements one in the other by the thousand are damage or malice, and each
++/// level is read again for the ones around it.
++fn too_deep(xml: &str) -> bool {
++    let mut depth = 0i32;
++    for pair in xml.as_bytes().windows(2) {
++        match pair {
++            b"</" | b"/>" => depth -= 1,
++            b"<!" | b"<?" => {}
++            [b'<', _] => depth += 1,
++            _ => {}
++        }
++        if depth > 1000 {
++            return true;
++        }
++    }
++    false
++}
++
+ /// Word reads a run's properties split over two adjacent `w:rPr` elements as
+ /// one: french_sexual_health's URLs carry the Hyperlink style in the first
+ /// and `sz` 18 in the second, and Word draws them blue, underlined and 9pt.
+@@ -1171,6 +1192,7 @@
+     let xml_content = read_zip_text(zip, "word/document.xml").ok_or_else(|| {
+         Error::InvalidDocx("missing word/document.xml (is this a DOCX file?)".into())
+     })?;
++    crate::fonts::vietnamese::look_at(&xml_content);
+ 
+     let xml = roxmltree::Document::parse(&xml_content)
+         .map_err(|e| Error::InvalidDocx(format!("word/document.xml: {e}")))?;
+@@ -2041,6 +2063,13 @@
+     // --- Theme color key resolution ---
+ 
+     #[test]
++    fn nesting_is_bounded() {
++        let nested = |n: usize| format!("<?xml?><!-- x -->{}<b/>{}", "<a c='d'>".repeat(n), "</a>".repeat(n));
++        assert!(!too_deep(&nested(900)) && too_deep(&nested(1100)));
++        assert!(!too_deep(&"<a><b c='>'/></a>".repeat(5000)));
++    }
++
++    #[test]
+     fn test_resolve_theme_color_key() {
+         assert_eq!(resolve_theme_color_key("dk1"), "dk1");
+         assert_eq!(resolve_theme_color_key("tx1"), "dk1");
+--- a/src/docx/numbering.rs
++++ b/src/docx/numbering.rs
+@@ -70,7 +70,13 @@
+     /// A default Paragraph carrying this label: the `..` base of the body and
+     /// cell paragraph literals. The indents and the num tab stay with the
+     /// caller, which merges them with the paragraph's own.
+-    pub(super) fn into_paragraph(self) -> Paragraph {
++    pub(super) fn into_paragraph(mut self) -> Paragraph {
++        if let Some(font) = &mut self.font {
++            if crate::fonts::vietnamese::is_old(self.label.chars()) {
++                crate::fonts::vietnamese::to_unicode(&mut self.label, font, &mut 1.0);
++            }
++            crate::fonts::symbols::to_unicode(&mut self.label, font);
++        }
+         Paragraph {
+             list_label: self.label,
+             list_number: self.number,
+--- a/src/docx/runs.rs
++++ b/src/docx/runs.rs
+@@ -210,6 +210,7 @@
+             underline_style: self.underline_style,
+             color: self.color,
+             vanish: self.vanish,
++            position: self.position, // MathType lowers its formulas so
+             ..self.minimal_run()
+         }
+     }
+@@ -1791,7 +1792,8 @@
+                             }
+                             pending_text.extend(part.chars().map(|c| match c {
+                                 '\n' => ' ',
+-                                '\u{AD}' => '-',
++                                // In .VnTime it is the letter ư.
++                                '\u{AD}' if !crate::fonts::vietnamese::is_tcvn3(&fmt.font_name) => '-',
+                                 c => c,
+                             }));
+                             if glue {
+@@ -2060,6 +2062,16 @@
+         .unwrap_or(false)
+         || page_break_before_content;
+ 
++    use crate::fonts::vietnamese;
++    let old = runs.iter().filter(|r| vietnamese::is_old_font(&r.font_name));
++    let old = vietnamese::is_old(old.flat_map(|r| r.text.chars()));
++    for run in &mut runs {
++        if old {
++            vietnamese::to_unicode(&mut run.text, &mut run.font_name, &mut run.text_scale);
++        }
++        crate::fonts::symbols::to_unicode(&mut run.text, &mut run.font_name);
++        crate::fonts::symbols::narrow(&mut run.font_name, &mut run.text_scale);
++    }
+     drop_idle_soft_hyphens(&mut runs);
+     ensure_nonempty_paragraph(&mut runs, ppr, para_style, ctx, has_page_break_before);
+ 
+--- a/src/docx/tables.rs
++++ b/src/docx/tables.rs
+@@ -530,7 +530,18 @@
+                 .unwrap_or(CellVAlign::Top);
+ 
+             let text_direction = match tc_pr.and_then(|pr| wml_attr(pr, "textDirection")) {
+-                Some("tbRlV" | "tbRl" | "rlV" | "rl" | "tbV" | "tb") => TextDirection::TbRl,
++                Some("tbRlV" | "tbRl" | "rlV" | "rl" | "tbV" | "tb") => {
++                    let upright = tc
++                        .descendants()
++                        .filter(|n| n.tag_name().name() == "t")
++                        .filter_map(|n| n.text())
++                        .any(|t| t.chars().any(super::is_east_asian_char));
++                    if upright {
++                        TextDirection::TbRl
++                    } else {
++                        TextDirection::Turned
++                    }
++                }
+                 Some("btLr" | "lr" | "lrV" | "lrTbV") => TextDirection::BtLr,
+                 _ => TextDirection::LrTb,
+             };
+--- a/src/docx/textbox.rs
++++ b/src/docx/textbox.rs
+@@ -161,6 +161,7 @@
+ 
+ /// Parse `a:prstGeom` or `a:custGeom` from an spPr node into `ShapeGeometry`.
+ pub(super) fn parse_shape_geometry(sp_pr: roxmltree::Node) -> ShapeGeometry {
++    let ends = parse_line_ends(find_dml(sp_pr, "ln"));
+     if let Some(prst_geom) = find_dml(sp_pr, "prstGeom") {
+         let preset = prst_geom.attribute("prst").unwrap_or("rect").to_string();
+         let adjustments = parse_avlst(prst_geom);
+@@ -168,6 +169,7 @@
+             preset: Some(preset),
+             adjustments,
+             custom: None,
++            ends,
+         };
+     }
+ 
+@@ -178,6 +180,7 @@
+             preset: None,
+             adjustments: Vec::new(),
+             custom: Some(custom),
++            ends,
+         };
+     }
+ 
+@@ -310,7 +313,10 @@
+ /// Line and arc presets without text are connectors.
+ pub(super) fn is_connector_wsp(wsp: roxmltree::Node, sp_pr: roxmltree::Node) -> bool {
+     let prst = find_dml(sp_pr, "prstGeom").and_then(|g| g.attribute("prst"));
+-    matches!(prst, Some("line" | "straightConnector1" | "arc")) && find_wps(wsp, "txbx").is_none()
++    let filled = prst == Some("arc") && find_dml(sp_pr, "solidFill").is_some();
++    matches!(prst, Some("line" | "straightConnector1" | "arc"))
++        && !filled
++        && find_wps(wsp, "txbx").is_none()
+ }
+ 
+ pub(super) fn parse_textbox_from_wsp<R: Read + std::io::Seek>(
+@@ -478,7 +484,8 @@
+ 
+     // A text-less shape with its own picture fill is a picture with the
+     // shape's outline (`picture_filled_shape`), not an outline around nothing.
+-    let own_picture_fill = !group_fill && has_picture_fill;
++    let flip = shape_flip(sp_pr);
++    let own_picture_fill = !group_fill && has_picture_fill && flip == [false; 2];
+     if paragraphs.is_empty()
+         && link.is_none()
+         && (own_picture_fill || (fill.is_none() && !has_picture_fill && stroke_color.is_none()))
+@@ -500,6 +507,11 @@
+     // (textbox-outline-inset). Size, anchoring and wrapping stay at their
+     // defaults for the caller to fill in.
+     Some(Textbox {
++        rotation_deg: sp_pr
++            .and_then(|sp| find_dml(sp, "xfrm"))
++            .and_then(|x| angle_attr(x, "rot"))
++            .unwrap_or(0.0),
++        flip,
+         paragraphs,
+         tables,
+         fill,
+@@ -527,6 +539,15 @@
+     })
+ }
+ 
++/// The flipH and flipV of a shape's `a:xfrm`.
++pub(super) fn shape_flip(sp_pr: Option<roxmltree::Node>) -> [bool; 2] {
++    let xfrm = sp_pr.and_then(|sp| find_dml(sp, "xfrm"));
++    ["flipH", "flipV"].map(|name| {
++        xfrm.and_then(|x| x.attribute(name))
++            .is_some_and(|v| v == "1" || v == "true")
++    })
++}
++
+ /// The `window` (left, top, right, bottom fractions) of a picture already
+ /// cropped to `crop`.
+ fn crop_within(crop: Option<[f32; 4]>, window: [f32; 4]) -> [f32; 4] {
+@@ -565,6 +586,27 @@
+ 
+ /// Parse a `wps:wsp` connector node (line/arc preset) into a ConnectorShape
+ /// with zeroed position/size — the caller supplies the placement.
++fn parse_line_ends(ln: Option<roxmltree::Node>) -> [LineEnd; 2] {
++    ["headEnd", "tailEnd"].map(|tag| {
++        ln.and_then(|ln| find_dml(ln, tag))
++            .map_or_else(LineEnd::default, |n| {
++                let size = |attr| {
++                    n.attribute(attr)
++                        .map(LineEndSize::from_attr)
++                        .unwrap_or_default()
++                };
++                LineEnd {
++                    kind: n
++                        .attribute("type")
++                        .map(ArrowEnd::from_attr)
++                        .unwrap_or_default(),
++                    width: size("w"),
++                    length: size("len"),
++                }
++            })
++    })
++}
++
+ pub(super) fn parse_connector_shape_node(
+     wsp: roxmltree::Node,
+     theme: &ThemeFonts,
+@@ -628,26 +670,7 @@
+         .and_then(|ln| emu_attr_opt(ln, "w"))
+         .unwrap_or_else(|| parse_style_stroke_width(wsp, theme));
+ 
+-    let line_end = |tag| {
+-        ln_node
+-            .and_then(|ln| find_dml(ln, tag))
+-            .map_or_else(LineEnd::default, |n| {
+-                let size = |attr| {
+-                    n.attribute(attr)
+-                        .map(LineEndSize::from_attr)
+-                        .unwrap_or_default()
+-                };
+-                LineEnd {
+-                    kind: n
+-                        .attribute("type")
+-                        .map(ArrowEnd::from_attr)
+-                        .unwrap_or_default(),
+-                    width: size("w"),
+-                    length: size("len"),
+-                }
+-            })
+-    };
+-    let (head_end, tail_end) = (line_end("headEnd"), line_end("tailEnd"));
++    let [head_end, tail_end] = parse_line_ends(ln_node);
+ 
+     Some(ConnectorShape {
+         behind_doc: false,
+@@ -660,6 +683,7 @@
+         stroke_color,
+         stroke_width,
+         connector_type,
++        stroke_dash: ln_node.map_or(&[], parse_prst_dash),
+         head_end,
+         tail_end,
+         z_index: 0,
+--- a/src/docx/vml_shape.rs
++++ b/src/docx/vml_shape.rs
+@@ -204,6 +204,7 @@
+             preset: Some(preset.to_string()),
+             adjustments: Vec::new(),
+             custom: None,
++            ends: Default::default(),
+         },
+         stroke_color: stroked.then_some(stroke_color),
+         stroke_width,
+@@ -238,13 +239,17 @@
+ pub(super) fn parse_connector_from_vml(pict: roxmltree::Node) -> Option<ConnectorShape> {
+     let shape = pict
+         .children()
+-        .find(|n| n.has_tag_name((VML_NS, "shape")))?;
++        .find(|n| n.has_tag_name((VML_NS, "shape")) || n.has_tag_name((VML_NS, "line")))?;
+     let mut line = parse_vml_line(shape)?;
+     let style = shape.attribute("style").unwrap_or("");
+     if vml_style_prop(style, "visibility") == Some("hidden") {
+         return None;
+     }
+-    let b = parse_vml_box_style(style);
++    let mut b = parse_vml_box_style(style);
++    if let Some([x, y, w, h]) = vml_line_box(shape) {
++        (b.margin_left, b.margin_top) = (b.margin_left + x, b.margin_top + y);
++        (b.width, b.height) = (w, h);
++    }
+     if !b.width.is_finite()
+         || !b.height.is_finite()
+         || b.width < 0.0
+@@ -273,13 +278,58 @@
+     (color.unwrap_or([0, 0, 0]), width.unwrap_or(0.75))
+ }
+ 
+-/// A stroked VML line (`o:spt` 32) with zeroed position and size; the caller
++/// The two ends of a `v:line`.
++fn vml_line_ends(shape: roxmltree::Node) -> Option<[(f32, f32); 2]> {
++    if !shape.has_tag_name((VML_NS, "line")) {
++        return None;
++    }
++    let end = |name, usual: f32| {
++        let Some(text) = shape.attribute(name) else {
++            return Some((usual, usual));
++        };
++        let (x, y) = text.split_once(',')?;
++        let read = |v: &str| if v.trim().is_empty() { Some(0.0) } else { parse_pt(v) };
++        Some((read(x)?, read(y)?)).filter(|p| p.0.is_finite() && p.1.is_finite())
++    };
++    Some([end("from", 0.0)?, end("to", 10.0)?])
++}
++
++/// The box around a `v:line`: left, top, width, height.
++pub(super) fn vml_line_box(shape: roxmltree::Node) -> Option<[f32; 4]> {
++    let [a, b] = vml_line_ends(shape)?;
++    Some([a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs()])
++}
++
++fn vml_arrow(stroke: Option<roxmltree::Node>, name: &str) -> crate::model::LineEnd {
++    use crate::model::ArrowEnd;
++    crate::model::LineEnd {
++        kind: match stroke.and_then(|s| s.attribute(name)) {
++            Some("block") => ArrowEnd::Triangle,
++            Some("classic") => ArrowEnd::Stealth,
++            Some("open") => ArrowEnd::Arrow,
++            Some("diamond") => ArrowEnd::Diamond,
++            Some("oval") => ArrowEnd::Oval,
++            _ => ArrowEnd::None,
++        },
++        ..Default::default()
++    }
++}
++
++/// A stroked VML line (`v:line`, or `o:spt` 32) with zeroed position and size; the caller
+ /// supplies the placement.
+ pub(super) fn parse_vml_line(shape: roxmltree::Node) -> Option<ConnectorShape> {
+-    if vml_spt(shape) != Some(32) || vml_off(shape.attribute("stroked")) {
++    let ends = vml_line_ends(shape);
++    if (vml_spt(shape) != Some(32) && ends.is_none()) || vml_off(shape.attribute("stroked")) {
+         return None;
+     }
+     let flip = vml_style_prop(shape.attribute("style").unwrap_or(""), "flip").unwrap_or("");
++    let (mut flip_h, mut flip_v) = (flip.contains('x'), flip.contains('y'));
++    if let Some([a, b]) = ends {
++        (flip_h, flip_v) = (a.0 > b.0, a.1 > b.1);
++    }
++    let stroke = shape
++        .children()
++        .find(|n| n.has_tag_name((VML_NS, "stroke")));
+     let (stroke_color, stroke_width) = vml_stroke(shape);
+     Some(ConnectorShape {
+         behind_doc: false,
+@@ -296,11 +346,20 @@
+             0.75
+         },
+         connector_type: ConnectorType::Line {
+-            flip_h: flip.contains('x'),
+-            flip_v: flip.contains('y'),
++            flip_h,
++            flip_v,
++        },
++        stroke_dash: match stroke.and_then(|s| s.attribute("dashstyle")) {
++            None | Some("solid") => &[],
++            Some("1 1" | "shortDot" | "shortdot") => &[1.0, 1.0],
++            Some("dot") => &[1.0, 3.0],
++            Some("shortDash" | "shortdash") => &[3.0, 1.0],
++            Some("longDash" | "longdash") => &[8.0, 3.0],
++            Some("dashDot" | "dashdot") => &[4.0, 3.0, 1.0, 3.0],
++            Some(_) => &[4.0, 3.0],
+         },
+-        head_end: Default::default(),
+-        tail_end: Default::default(),
++        head_end: vml_arrow(stroke, "startarrow"),
++        tail_end: vml_arrow(stroke, "endarrow"),
+         z_index: 0,
+         v_from_line: false,
+         on_line: false,
+--- a/src/fonts/embed.rs
++++ b/src/fonts/embed.rs
+@@ -717,6 +717,14 @@
+ fn resolve_glyph(face: &Face, ch: char) -> Option<ttf_parser::GlyphId> {
+     face.glyph_index(ch)
+         .or_else(|| {
++            // A text font in Symbol's place: its "·" is not Symbol's bullet.
++            let symbolic = face.tables().cmap?.subtables.into_iter();
++            if symbolic.into_iter().any(|st| st.glyph_index(ch as u32).is_some()) {
++                return None;
++            }
++            face.glyph_index(crate::pdf::symbol_pua_to_unicode(ch)?)
++        })
++        .or_else(|| {
+             // Symbol fonts use Private Use Area (0xF000-0xF0FF); try the low byte
+             let cp = ch as u32;
+             if (0xF000..=0xF0FF).contains(&cp) {
+--- a/src/fonts/mod.rs
++++ b/src/fonts/mod.rs
+@@ -6,6 +6,8 @@
+ pub(crate) mod memory;
+ pub(crate) mod missing;
+ mod resolve;
++pub(crate) mod symbols;
++pub(crate) mod vietnamese;
+ 
+ use std::cell::RefCell;
+ use std::collections::{BTreeMap, HashMap};
+--- a/src/fonts/resolve.rs
++++ b/src/fonts/resolve.rs
+@@ -131,6 +131,9 @@
+     "MS Gothic",
+     "Noto Sans Symbols 2",
+     "DejaVu Sans",
++    // opencapt: all that Android has. Its Noto Sans CJK is a variable font, which a PDF cannot hold.
++    "Noto Sans Symbols",
++    "Noto Serif CJK SC",
+ ];
+ 
+ const BAHNSCHRIFT_ASCENT: f32 = 0.9965;
+@@ -265,6 +268,17 @@
+     }
+ }
+ 
++fn double_of(name: &str) -> Option<&'static str> {
++    match name.to_ascii_lowercase().as_str() {
++        "arial" => Some("Liberation Sans"),
++        "times new roman" => Some("Liberation Serif"),
++        "courier new" => Some("Liberation Mono"),
++        "calibri" | "calibri light" => Some("Carlito"),
++        "cambria" => Some("Caladea"),
++        _ => None,
++    }
++}
++
+ fn has_cjk_chars(chars: &FastSet<char>) -> bool {
+     chars.iter().any(|&c| crate::docx::is_east_asian_char(c))
+ }
+@@ -673,7 +687,11 @@
+     let style = std::cell::Cell::new((bold, italic));
+     let mut try_candidate = |name: &str| {
+         let (bold, italic) = style.get();
+-        try_font(pdf, name, bold, italic, refs, alloc, ctx)
++        // opencapt: a computer without Office's fonts has their doubles, of the same widths.
++        [Some(name), double_of(name)]
++            .into_iter()
++            .flatten()
++            .find_map(|name| try_font(pdf, name, bold, italic, refs, alloc, ctx))
+     };
+ 
+     // Word looks the run's whole name up: "Archivo;sans-serif" has no entry
+@@ -816,6 +834,10 @@
+             } else {
+                 family_fallback(family, table_entry.and_then(|e| e.charset))
+             };
++            if fallback == "Cambria" {
++                // opencapt: without it, any face with serifs is nearer than Arial.
++                return try_list("serif", &["Cambria", "Times New Roman"], &mut try_candidate);
++            }
+             let m = try_candidate(fallback)?;
+             log::info!("Font substitution: {primary} → family {family:?} fallback \"{fallback}\"");
+             substituted.set(true);
+--- a/src/fonts/symbols.rs
++++ b/src/fonts/symbols.rs
+@@ -0,0 +1,133 @@
++//! The fonts of signs (Wingdings, Symbol…) that every Windows has and hardly
++//! any other computer: without them their codes are turned to Unicode, which
++//! other fonts draw. Else a tick (Wingdings `ü`) would print as a letter.
++
++use std::cell::RefCell;
++
++use super::FontIndex;
++
++type Signs = &'static [(u8, char)];
++
++thread_local! {
++    /// The fonts of `ALL` that this conversion has to do without.
++    static LACKING: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
++}
++
++static ALL: &[(&str, Signs)] = &[
++    ("symbol", SYMBOL),
++    ("wingdings", WINGDINGS),
++    ("wingdings 2", WINGDINGS_2),
++    ("wingdings 3", WINGDINGS_3),
++    ("webdings", WEBDINGS),
++];
++
++pub(crate) fn look_up(index: &FontIndex) {
++    let lacking = ALL.iter().map(|f| f.0).chain([NARROW]);
++    let lacking = lacking.filter(|name| index.find_font_file(name, false, false).is_none());
++    LACKING.set(lacking.collect());
++}
++
++const NARROW: &str = "arial narrow";
++
++/// Arial Narrow is as wide as Arial at 82%.
++pub(crate) fn narrow(font: &mut String, scale: &mut f32) {
++    if font.trim().eq_ignore_ascii_case(NARROW) && LACKING.with_borrow(|l| l.contains(&NARROW)) {
++        *font = "Arial".to_string();
++        *scale *= 0.82;
++    }
++}
++
++/// Rewrites `text` set in `font` when that is a font of signs that is missing.
++/// Letters past Latin-1 are left alone: they are what they say already.
++pub(crate) fn to_unicode(text: &mut String, font: &mut String) {
++    let name = font.trim().to_ascii_lowercase();
++    if !LACKING.with_borrow(|l| l.contains(&name.as_str())) {
++        return;
++    }
++    let Some((_, signs)) = ALL.iter().find(|f| f.0 == name) else {
++        return;
++    };
++    *text = text
++        .chars()
++        .map(|c| match c as u32 {
++            0x21..=0xFF | 0xF021..=0xF0FF => signs
++                .iter()
++                .find(|s| u32::from(s.0) == c as u32 & 0xFF)
++                .map_or('▪', |s| s.1),
++            0xF020 => ' ',
++            _ => c,
++        })
++        .collect();
++    // Go gives a font of this name, Liberation Sans with lines as high as the missing one's.
++    *font = format!("{} signs", name.split(' ').next().unwrap_or_default());
++}
++
++static SYMBOL: &[(u8, char)] = &[
++    (0x21, '!'), (0x22, '∀'), (0x23, '#'), (0x24, '∃'), (0x25, '%'), (0x26, '&'), (0x27, '∋'),
++    (0x28, '('), (0x29, ')'), (0x2A, '∗'), (0x2B, '+'), (0x2C, ','), (0x2D, '−'), (0x2E, '.'),
++    (0x2F, '/'), (0x30, '0'), (0x31, '1'), (0x32, '2'), (0x33, '3'), (0x34, '4'), (0x35, '5'),
++    (0x36, '6'), (0x37, '7'), (0x38, '8'), (0x39, '9'), (0x3A, ':'), (0x3B, ';'), (0x3C, '<'),
++    (0x3D, '='), (0x3E, '>'), (0x3F, '?'), (0x40, '≅'), (0x41, 'Α'), (0x42, 'Β'), (0x43, 'Χ'),
++    (0x44, 'Δ'), (0x45, 'Ε'), (0x46, 'Φ'), (0x47, 'Γ'), (0x48, 'Η'), (0x49, 'Ι'), (0x4A, 'ϑ'),
++    (0x4B, 'Κ'), (0x4C, 'Λ'), (0x4D, 'Μ'), (0x4E, 'Ν'), (0x4F, 'Ο'), (0x50, 'Π'), (0x51, 'Θ'),
++    (0x52, 'Ρ'), (0x53, 'Σ'), (0x54, 'Τ'), (0x55, 'Υ'), (0x56, 'ς'), (0x57, 'Ω'), (0x58, 'Ξ'),
++    (0x59, 'Ψ'), (0x5A, 'Ζ'), (0x5B, '['), (0x5C, '∴'), (0x5D, ']'), (0x5E, '⊥'), (0x5F, '_'),
++    (0x61, 'α'), (0x62, 'β'), (0x63, 'χ'), (0x64, 'δ'), (0x65, 'ε'), (0x66, 'φ'), (0x67, 'γ'),
++    (0x68, 'η'), (0x69, 'ι'), (0x6A, 'ϕ'), (0x6B, 'κ'), (0x6C, 'λ'), (0x6D, 'μ'), (0x6E, 'ν'),
++    (0x6F, 'ο'), (0x70, 'π'), (0x71, 'θ'), (0x72, 'ρ'), (0x73, 'σ'), (0x74, 'τ'), (0x75, 'υ'),
++    (0x76, 'ϖ'), (0x77, 'ω'), (0x78, 'ξ'), (0x79, 'ψ'), (0x7A, 'ζ'), (0x7B, '{'), (0x7C, '|'),
++    (0x7D, '}'), (0x7E, '~'), (0xA0, '€'), (0xA1, 'ϒ'), (0xA2, '′'), (0xA3, '≤'), (0xA4, '⁄'),
++    (0xA5, '∞'), (0xA6, 'ƒ'), (0xA7, '♣'), (0xA8, '♦'), (0xA9, '♥'), (0xAA, '♠'), (0xAB, '↔'),
++    (0xAC, '←'), (0xAD, '↑'), (0xAE, '→'), (0xAF, '↓'), (0xB0, '°'), (0xB1, '±'), (0xB2, '″'),
++    (0xB3, '≥'), (0xB4, '×'), (0xB5, '∝'), (0xB6, '∂'), (0xB7, '•'), (0xB8, '÷'), (0xB9, '≠'),
++    (0xBA, '≡'), (0xBB, '≈'), (0xBC, '…'), (0xBD, '|'), (0xBE, '—'), (0xBF, '↵'), (0xC0, 'ℵ'),
++    (0xC1, 'ℑ'), (0xC2, 'ℜ'), (0xC3, '℘'), (0xC4, '⊗'), (0xC5, '⊕'), (0xC6, '∅'), (0xC7, '∩'),
++    (0xC8, '∪'), (0xC9, '⊃'), (0xCA, '⊇'), (0xCB, '⊄'), (0xCC, '⊂'), (0xCD, '⊆'), (0xCE, '∈'),
++    (0xCF, '∉'), (0xD0, '∠'), (0xD1, '∇'), (0xD2, '®'), (0xD3, '©'), (0xD4, '™'), (0xD5, '∏'),
++    (0xD6, '√'), (0xD7, '⋅'), (0xD8, '¬'), (0xD9, '∧'), (0xDA, '∨'), (0xDB, '⇔'), (0xDC, '⇐'),
++    (0xDD, '⇑'), (0xDE, '⇒'), (0xDF, '⇓'), (0xE0, '◊'), (0xE1, '〈'), (0xE2, '®'), (0xE3, '©'),
++    (0xE4, '™'), (0xE5, '∑'), (0xE6, '('), (0xE7, '|'), (0xE8, '('), (0xE9, '['), (0xEA, '|'),
++    (0xEB, '['), (0xEC, '{'), (0xED, '{'), (0xEE, '{'), (0xEF, '|'), (0xF1, '〉'), (0xF2, '∫'),
++    (0xF3, '⌠'), (0xF4, '|'), (0xF5, '⌡'), (0xF6, ')'), (0xF7, '|'), (0xF8, ')'), (0xF9, ']'),
++    (0xFA, '|'), (0xFB, ']'), (0xFC, '}'), (0xFD, '}'), (0xFE, '}'),
++];
++
++static WINGDINGS: &[(u8, char)] = &[
++    (0x21, '✏'), (0x22, '✂'), (0x23, '✁'), (0x28, '☎'), (0x29, '✆'), (0x2A, '✉'), (0x2B, '✉'),
++    (0x36, '⌛'), (0x37, '⌨'), (0x3E, '✇'), (0x3F, '✍'), (0x40, '✍'), (0x41, '✌'), (0x45, '☜'),
++    (0x46, '☞'), (0x47, '☝'), (0x48, '☟'), (0x49, '✋'), (0x4A, '☺'), (0x4C, '☹'), (0x4E, '☠'),
++    (0x4F, '⚐'), (0x51, '✈'), (0x52, '☼'), (0x54, '❄'), (0x55, '✞'), (0x56, '✞'), (0x57, '✠'),
++    (0x58, '✠'), (0x59, '✡'), (0x5A, '☪'), (0x5B, '☯'), (0x5D, '☸'), (0x5E, '♈'), (0x5F, '♉'),
++    (0x60, '♊'), (0x61, '♋'), (0x62, '♌'), (0x63, '♍'), (0x64, '♎'), (0x65, '♏'), (0x66, '♐'),
++    (0x67, '♑'), (0x68, '♒'), (0x69, '♓'), (0x6A, '&'), (0x6B, '&'), (0x6C, '●'), (0x6D, '❍'),
++    (0x6E, '■'), (0x6F, '□'), (0x70, '□'), (0x71, '❑'), (0x72, '❒'), (0x73, '◆'), (0x74, '◆'),
++    (0x75, '◆'), (0x76, '❖'), (0x77, '◆'), (0x78, '☒'), (0x7A, '⌘'), (0x7B, '❀'), (0x7C, '✿'),
++    (0x7D, '❝'), (0x7E, '❞'), (0x80, '⓪'), (0x81, '①'), (0x82, '②'), (0x83, '③'), (0x84, '④'),
++    (0x85, '⑤'), (0x86, '⑥'), (0x87, '⑦'), (0x88, '⑧'), (0x89, '⑨'), (0x8A, '⑩'), (0x8B, '⓿'),
++    (0x8C, '❶'), (0x8D, '❷'), (0x8E, '❸'), (0x8F, '❹'), (0x90, '❺'), (0x91, '❻'), (0x92, '❼'),
++    (0x93, '❽'), (0x94, '❾'), (0x95, '❿'), (0x9E, '·'), (0x9F, '•'), (0xA0, '▪'), (0xA1, '○'),
++    (0xA2, '○'), (0xA3, '○'), (0xA4, '◉'), (0xA5, '◎'), (0xA6, '○'), (0xA7, '▪'), (0xA8, '□'),
++    (0xAA, '✦'), (0xAB, '★'), (0xAC, '✶'), (0xAD, '✴'), (0xAE, '✹'), (0xAF, '✵'), (0xB5, '✪'),
++    (0xB6, '✰'), (0xD5, '⌫'), (0xD6, '⌦'), (0xD8, '➢'), (0xDC, '➲'), (0xDF, '←'), (0xE0, '→'),
++    (0xE1, '↑'), (0xE2, '↓'), (0xE3, '↖'), (0xE4, '↗'), (0xE5, '↙'), (0xE6, '↘'), (0xE7, '←'),
++    (0xE8, '→'), (0xE9, '↑'), (0xEA, '↓'), (0xEB, '↖'), (0xEC, '↗'), (0xED, '↙'), (0xEE, '↘'),
++    (0xEF, '⇦'), (0xF0, '⇨'), (0xF1, '⇧'), (0xF2, '⇩'), (0xF3, '⇔'), (0xF9, '▭'), (0xFA, '▫'),
++    (0xFB, '✗'), (0xFC, '✓'), (0xFD, '☒'), (0xFE, '☑'),
++];
++
++static WINGDINGS_2: &[(u8, char)] = &[
++    (0x4F, '✗'), (0x50, '✓'), (0x51, '☒'), (0x52, '☑'), (0x53, '☒'), (0x54, '☒'), (0x55, '⊗'),
++    (0x96, '•'), (0x97, '●'), (0x98, '●'), (0x99, '○'), (0x9E, '·'), (0x9F, '•'), (0xA0, '▪'),
++    (0xA1, '■'), (0xA2, '■'), (0xA3, '□'), (0xAE, '◆'), (0xAF, '◇'),
++];
++
++static WINGDINGS_3: &[(u8, char)] = &[
++    (0x66, '←'), (0x67, '→'), (0x68, '↑'), (0x69, '↓'), (0x70, '▲'), (0x71, '▼'), (0x72, '△'),
++    (0x73, '▽'), (0x74, '◀'), (0x75, '▶'), (0x76, '◁'), (0x77, '▷'), (0x7D, '▶'), (0x81, '▲'),
++    (0x82, '▼'), (0x83, '◄'), (0x84, '►'),
++];
++
++static WEBDINGS: &[(u8, char)] = &[
++    (0x33, '◀'), (0x34, '▶'), (0x35, '▲'), (0x36, '▼'), (0x59, '♥'), (0x61, '✔'), (0x63, '□'),
++    (0x67, '■'), (0x6E, '●'), (0x72, '✗'),
++];
+--- a/src/fonts/vietnamese.rs
++++ b/src/fonts/vietnamese.rs
+@@ -0,0 +1,182 @@
++//! The fonts Vietnamese was typed in before Unicode: `.VnTime` (TCVN3) and
++//! `VNI-Times` draw Vietnamese letters for the codes of other ones. They are
++//! seldom installed today, so without them the text is turned to Unicode.
++
++use std::cell::Cell;
++
++thread_local! {
++    /// Whether the document is mostly in the old codes.
++    static OLD: Cell<bool> = const { Cell::new(false) };
++}
++
++fn only_unicode(c: char) -> bool {
++    matches!(c, '\u{1EA0}'..='\u{1EF9}' | 'ă' | 'Ă' | 'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư')
++}
++
++/// About half of the marked letters of Vietnamese in Unicode are past Latin-1.
++pub(crate) fn look_at(document: &str) {
++    let old = document.chars().filter(|c| matches!(c, '\u{A1}'..='\u{FF}')).count();
++    OLD.set(old > 3 * document.chars().filter(|&c| only_unicode(c)).count());
++}
++
++/// Whether text is in the old codes: many templates name an old font for text
++/// that is Unicode. Letters of both say nothing, then the document decides.
++pub(crate) fn is_old(text: impl Iterator<Item = char> + Clone) -> bool {
++    const BOTH: &str = "àáâãèéêìíòóôõùúýÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝ¡¿«»·®©§°±×÷²³¹ªº";
++    if text.clone().any(only_unicode) {
++        return false;
++    }
++    OLD.get() || text.clone().any(|c| matches!(c, '\u{A1}'..='\u{FF}') && !BOTH.contains(c))
++}
++
++pub(crate) fn is_old_font(font: &str) -> bool {
++    is_tcvn3(font) || font.trim().get(..4).is_some_and(|start| start.eq_ignore_ascii_case("vni-"))
++}
++
++/// Each vowel bare, then with sắc, huyền, hỏi, ngã and nặng.
++const VOWELS: [&str; 12] = [
++    "aáàảãạ", "ăắằẳẵặ", "âấầẩẫậ", "eéèẻẽẹ", "êếềểễệ", "iíìỉĩị", "oóòỏõọ", "ôốồổỗộ", "ơớờởỡợ",
++    "uúùủũụ", "ưứừửữự", "yýỳỷỹỵ",
++];
++
++/// What TCVN3 has from 0xA1 on; a dot where it has nothing.
++const TCVN3: &str = "ĂÂÊÔƠƯĐăâêôơưđ......àảãáạ.ằẳẵắ.......ặầẩẫấậè.ẻẽéẹềểễếệìỉ...ĩíịò.ỏõóọồổỗốộờởỡớợù.ủũúụừửữứựỳỷỹýỵ";
++
++pub(crate) fn is_tcvn3(font: &str) -> bool {
++    font.trim().get(..3).is_some_and(|start| start.eq_ignore_ascii_case(".vn"))
++}
++
++pub(crate) fn to_unicode(text: &mut String, font: &mut String, scale: &mut f32) {
++    let name = font.trim().to_lowercase();
++    let tcvn3 = is_tcvn3(font);
++    if !is_old_font(font) {
++        return;
++    }
++    let styles = [(false, false), (true, false), (false, true), (true, true)];
++    if styles.iter().any(|s| super::memory::lookup(&(name.clone(), s.0, s.1)).is_some()) {
++        return;
++    }
++    *text = if tcvn3 { from_tcvn3(text) } else { from_vni(text) };
++    // .VnTimeH has capitals only.
++    if tcvn3 && font.trim().ends_with('H') {
++        *text = text.to_uppercase();
++    }
++    let has = |parts: &[&str]| parts.iter().any(|p| name.contains(p));
++    if has(&["narrow"]) {
++        *scale *= 0.82;
++    }
++    *font = if has(&["courier"]) {
++        "Courier New"
++    } else if has(&["time", "century", "antiqua", "book", "garamond", "palatin"]) {
++        "Times New Roman"
++    } else {
++        "Arial"
++    }
++    .to_string();
++}
++
++/// A chart part with its labels in Unicode. A chart hardly mixes fonts, so the
++/// first old one it names tells how to read them.
++pub(crate) fn chart(xml: String) -> String {
++    let Some(font) = xml
++        .split("typeface=\"")
++        .skip(1)
++        .filter_map(|rest| rest.split('"').next())
++        .find(|font| is_old_font(font))
++    else {
++        return xml;
++    };
++    // `<c:v>text` or `<a:t>text`, by what comes after each `<`.
++    fn label(piece: &str) -> Option<(&str, &str)> {
++        let (tag, text) = piece.split_once('>')?;
++        matches!(tag.split_whitespace().next()?.rsplit(':').next()?, "v" | "t").then_some((tag, text))
++    }
++    let labels = xml.split('<').filter_map(|p| label(p));
++    if !is_old(labels.flat_map(|l| l.1.chars())) {
++        return xml;
++    }
++    let mut new_font = font.to_string();
++    to_unicode(&mut String::new(), &mut new_font, &mut 1.0);
++    let mut out = String::with_capacity(xml.len());
++    for (i, piece) in xml.split('<').enumerate() {
++        if i > 0 {
++            out.push('<');
++        }
++        if let Some((tag, text)) = label(piece) {
++            let mut text = text.to_string();
++            // Capitals would break `&amp;`.
++            let font = if text.contains('&') { font.trim_end_matches('H') } else { font };
++            to_unicode(&mut text, &mut font.to_string(), &mut 1.0);
++            out.push_str(tag);
++            out.push('>');
++            out.push_str(&text);
++        } else {
++            out.push_str(piece);
++        }
++    }
++    out.replace(&format!("typeface=\"{font}\""), &format!("typeface=\"{new_font}\""))
++}
++
++fn from_tcvn3(text: &str) -> String {
++    text.chars()
++        .map(|c| {
++            let at = (c as usize).checked_sub(0xA1);
++            at.and_then(|at| TCVN3.chars().nth(at)).filter(|&v| v != '.').unwrap_or(c)
++        })
++        .collect()
++}
++
++/// VNI writes a vowel and then its marks as one more letter.
++fn from_vni(text: &str) -> String {
++    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
++    let mut out = String::with_capacity(text.len());
++    let mut rest = text.chars().peekable();
++    while let Some(c) = rest.next() {
++        let vowel = match small(c) {
++            'ô' => 'ơ',
++            'ö' => 'ư',
++            v => v,
++        };
++        let marked = rest.peek().and_then(|&mark| {
++            let (vowel, tone) = match (vowel, small(mark)) {
++                ('a' | 'e' | 'o' | 'ơ' | 'u' | 'ư' | 'y', m) if "ùøûõï".contains(m) => {
++                    (vowel, 1 + "ùøûõï".chars().position(|x| x == m)?)
++                }
++                ('a' | 'e' | 'o', m) if "âáàåãä".contains(m) => {
++                    let hat = match vowel {
++                        'a' => 'â',
++                        'e' => 'ê',
++                        _ => 'ô',
++                    };
++                    (hat, "âáàåãä".chars().position(|x| x == m)?)
++                }
++                ('a', m) => ('ă', "êéèúüë".chars().position(|x| x == m)?),
++                _ => return None,
++            };
++            VOWELS.iter().find(|v| v.starts_with(vowel))?.chars().nth(tone)
++        });
++        let letter = if let Some(letter) = marked {
++            rest.next();
++            letter
++        } else {
++            match vowel {
++                'æ' => 'ỉ',
++                'ó' => 'ĩ',
++                'ò' => 'ị',
++                'î' => 'ỵ',
++                'ñ' => 'đ',
++                'ơ' | 'ư' => vowel,
++                _ => {
++                    out.push(c);
++                    continue;
++                }
++            }
++        };
++        if c.is_uppercase() {
++            out.extend(letter.to_uppercase());
++        } else {
++            out.push(letter);
++        }
++    }
++    out
++}
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -191,6 +191,7 @@
+     take_bookmark_positions();
+     take_missing_fonts();
+     let _fonts = fonts::memory::install(&options.fonts);
++    fonts::symbols::look_up(fonts::FontIndex::for_setup(&options.font_setup()));
+     let _compression = compression::scoped(options.compression);
+     let recording = options.display_list.then(pdf::canvas::Recording::start);
+     let pdf = docx::parse_bytes(docx, options.revisions).and_then(|doc| pdf::render(&doc, options));
+--- a/src/model/chart.rs
++++ b/src/model/chart.rs
+@@ -27,6 +27,14 @@
+     pub marker_size: Option<f32>,
+     pub marker_color: Option<[u8; 3]>,
+     pub marker_line_width: Option<f32>,
++    /// `c:smooth`: a curve through the points and not straight lines.
++    pub smooth: bool,
++    /// `c:scatterStyle` and the line of the series: scatter points are joined.
++    pub joined: bool,
++    /// Drawn as a line over the bars or areas of the chart.
++    pub over: bool,
++    /// Measured on a second value axis.
++    pub apart: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -46,7 +54,10 @@
+     },
+     Line,
+     Pie,
+-    Area,
++    /// Stacked, its values are the running sums.
++    Area {
++        stacked: bool,
++    },
+     Scatter,
+     Bubble,
+     Doughnut {
+@@ -72,7 +83,15 @@
+ 
+ #[derive(Clone)]
+ pub struct ChartAxis {
++    /// `c:scaling/c:min`, `c:max` and `c:majorUnit`.
++    pub limits: (Option<f32>, Option<f32>, Option<f32>),
+     pub labels: Vec<String>,
++    /// False when the axis is deleted or its labels are switched off.
++    pub labelled: bool,
++    /// How its numbers are written.
++    pub format: Option<String>,
++    /// `c:title`: its text, size and colour.
++    pub title: Option<(String, f32, [u8; 3])>,
+     pub gridline_color: Option<[u8; 3]>,
+     pub line_color: Option<[u8; 3]>,
+ }
+@@ -94,6 +113,8 @@
+     pub series: Vec<ChartSeries>,
+     pub cat_axis: Option<ChartAxis>,
+     pub val_axis: Option<ChartAxis>,
++    /// The value axis at the right of the `apart` series, and its number format.
++    pub second: Option<(ChartAxis, Option<String>)>,
+     pub legend: Option<ChartLegend>,
+     pub gap_width_pct: f32,
+     pub plot_border_color: Option<[u8; 3]>,
+@@ -101,6 +122,12 @@
+     pub val_format_code: Option<String>,
+     /// `c:title`'s text, when it has one of its own.
+     pub title: Option<String>,
++    pub title_look: ChartTitleLook,
++    /// The colour of all other text.
++    pub ink: [u8; 3],
++    pub sizes: ChartTextSizes,
++    /// What the slices of a pie say.
++    pub slice_labels: SliceLabels,
+     /// `c:dLbls/c:showVal`: each bar carries its value.
+     pub show_values: bool,
+     /// `c:dTable`: a table of the values under the plot, in place of the
+@@ -117,6 +144,55 @@
+     pub ex_text: Option<ChartExText>,
+ }
+ 
++/// The sizes of a chart's text in points, 10 when the part names none.
++#[derive(Clone, Copy)]
++pub struct ChartTextSizes {
++    pub axis: f32,
++    pub legend: f32,
++    pub labels: f32,
++}
++
++impl Default for ChartTextSizes {
++    fn default() -> Self {
++        ChartTextSizes {
++            axis: 10.0,
++            legend: 10.0,
++            labels: 10.0,
++        }
++    }
++}
++
++/// How `c:title` is written. Without properties of its own Word draws it in
++/// Arial, 18pt.
++#[derive(Clone)]
++pub struct ChartTitleLook {
++    pub face: String,
++    pub bold: bool,
++    pub size: f32,
++    pub color: [u8; 3],
++}
++
++impl Default for ChartTitleLook {
++    fn default() -> Self {
++        Self {
++            face: "Arial".to_string(),
++            bold: false,
++            size: 18.0,
++            color: [0; 3],
++        }
++    }
++}
++
++/// `c:dLbls` of a pie or doughnut, besides `show_values`.
++#[derive(Clone, Default)]
++pub struct SliceLabels {
++    pub names: bool,
++    /// The number format of the shares.
++    pub percent: Option<String>,
++    pub outside: bool,
++    pub color: [u8; 3],
++}
++
+ /// Size and colour of one kind of chart text.
+ #[derive(Clone, Copy)]
+ pub struct ChartText {
+--- a/src/model/drawing.rs
++++ b/src/model/drawing.rs
+@@ -229,6 +229,8 @@
+     pub preset: Option<String>,
+     pub adjustments: Vec<(String, i64)>,
+     pub custom: Option<CustomGeometry>,
++    /// `a:headEnd` and `a:tailEnd` of an open outline (a bent connector).
++    pub ends: [LineEnd; 2],
+ }
+ 
+ impl Default for ShapeGeometry {
+@@ -237,6 +239,7 @@
+             preset: Some("rect".to_string()),
+             adjustments: Vec::new(),
+             custom: None,
++            ends: Default::default(),
+         }
+     }
+ }
+@@ -435,6 +438,8 @@
+     pub stroke_color: [u8; 3],
+     pub stroke_width: f32,
+     pub connector_type: ConnectorType,
++    /// See `Textbox::stroke_dash`.
++    pub stroke_dash: &'static [f32],
+     pub head_end: LineEnd,
+     pub tail_end: LineEnd,
+     /// wp:anchor relativeHeight — stacking order among overlapping anchored
+@@ -485,6 +490,9 @@
+ 
+ #[derive(Default)]
+ pub struct Textbox {
++    /// `a:xfrm` flipH and flipV: the outline and the fill are mirrored, the
++    /// text is not.
++    pub flip: [bool; 2],
+     pub paragraphs: Vec<Paragraph>,
+     /// The tables of the box's story, each with the index of the paragraph
+     /// it comes before.
+@@ -634,7 +642,7 @@
+     pub fn text_turn_deg(&self) -> f32 {
+         match self.text_direction {
+             TextDirection::LrTb => 0.0,
+-            TextDirection::TbRl => 90.0,
++            TextDirection::TbRl | TextDirection::Turned => 90.0,
+             TextDirection::BtLr => 270.0,
+         }
+     }
+@@ -652,7 +660,7 @@
+         );
+         match self.text_direction {
+             TextDirection::LrTb => [l, r, t, b],
+-            TextDirection::TbRl => [t, b, r, l],
++            TextDirection::TbRl | TextDirection::Turned => [t, b, r, l],
+             TextDirection::BtLr => [b, t, l, r],
+         }
+     }
+--- a/src/model/table.rs
++++ b/src/model/table.rs
+@@ -20,6 +20,8 @@
+     LrTb,
+     TbRl,
+     BtLr,
++    /// tbRl in a cell without East Asian letters: whole lines turned 90° clockwise.
++    Turned,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+--- a/src/pdf/chart_legend.rs
++++ b/src/pdf/chart_legend.rs
+@@ -39,18 +39,21 @@
+ 
+ pub(super) fn render_chart_legend(
+     content: &mut Content,
++    ink: [u8; 3],
+     items: &[LegendItem],
+     placement: LegendPlacement,
+     label_font_key: &str,
+     label_font: Option<&FontEntry>,
+     swatch_size: f32,
+     line_h: f32,
++    legend_fs: f32,
+ ) {
+     if items.is_empty() {
+         return;
+     }
+ 
+-    let legend_fs = 10.0;
++    let swatch_size = swatch_size * legend_fs / 10.0;
++    let line_h = line_h * legend_fs / 10.0;
+     let spacing = 2.5;
+ 
+     // An entry runs from its key to its name's end, then a gap before the next.
+@@ -67,7 +70,7 @@
+                 let ly = ly_start - i as f32 * line_h;
+                 render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
+                 let text_x = lx + swatch_size + spacing + line_extension(&item.swatch);
+-                content.set_fill_gray(0.0);
++                fill_rgb(content, ink);
+                 show_text(
+                     content,
+                     label_font_key,
+@@ -90,7 +93,7 @@
+                 render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
+                 let ext = line_extension(&item.swatch);
+                 let text_x = lx + swatch_size + spacing + ext;
+-                content.set_fill_gray(0.0);
++                fill_rgb(content, ink);
+                 show_text(
+                     content,
+                     label_font_key,
+--- a/src/pdf/charts_3d.rs
++++ b/src/pdf/charts_3d.rs
+@@ -21,7 +21,7 @@
+             ..
+         }
+         | ChartType::Line
+-        | ChartType::Area => c.series.len().max(1),
++        | ChartType::Area { .. } => c.series.len().max(1),
+         _ => 1,
+     }
+ }
+--- a/src/pdf/charts_format.rs
++++ b/src/pdf/charts_format.rs
+@@ -40,10 +40,17 @@
+     match format_code {
+         Some(fmt) => apply_number_format(val, fmt),
+         None => {
+-            if step.fract() == 0.0 {
+-                format!("{}", val as i64)
+-            } else {
+-                format!("{:.1}", val)
++            // As many decimals as tell one step from the next, and "1" for "1.0".
++            let mut decimals = 0;
++            let mut unit = step;
++            while decimals < 6 && (unit - unit.round()).abs() > 0.001 {
++                unit *= 10.0;
++                decimals += 1;
++            }
++            let text = format!("{val:.decimals$}");
++            match text.contains('.') {
++                true => text.trim_end_matches('0').trim_end_matches('.').to_string(),
++                false => text,
+             }
+         }
+     }
+@@ -71,11 +78,34 @@
+         formatted
+     };
+ 
+-    if has_percent {
+-        format!("{}%", result)
+-    } else {
+-        result
++    let (before, after) = around_number(fmt);
++    let percent = if has_percent { "%" } else { "" };
++    format!("{before}{result}{percent}{after}")
++}
++
++/// The words that a format sets in quotes before and after the number, such as
++/// the unit in `#,##0 "đ"`.
++fn around_number(fmt: &str) -> (String, String) {
++    let (mut before, mut after) = (String::new(), String::new());
++    let (mut quoted, mut seen) = (false, false);
++    let mut chars = fmt.chars();
++    while let Some(c) = chars.next() {
++        let word = if seen { &mut after } else { &mut before };
++        match c {
++            '"' => quoted = !quoted,
++            _ if quoted => word.push(c),
++            ';' => break,
++            '0' | '#' => seen = true,
++            '\\' => word.extend(chars.next()),
++            '_' | '*' => {
++                chars.next();
++            }
++            ' ' if seen => word.push(c),
++            _ => {}
++        }
+     }
++    after.truncate(after.trim_end().len());
++    (before, after)
+ }
+ 
+ fn insert_thousands_separator(s: &str) -> String {
+@@ -134,6 +164,62 @@
+     lines
+ }
+ 
++/// What a value axis shows, from end to end.
++#[derive(Clone, Copy)]
++pub(super) struct Span {
++    pub(super) min: f32,
++    pub(super) max: f32,
++    pub(super) step: f32,
++}
++
++impl Span {
++    /// The range for values from `low` to `high`. `usual` is the one that
++    /// starts at zero; it stays unless a value is below or `limits` say else.
++    pub(super) fn new(
++        low: f32,
++        high: f32,
++        usual: (f32, f32),
++        limits: (Option<f32>, Option<f32>, Option<f32>),
++    ) -> Span {
++        let (mut step, mut max) = usual;
++        let mut min = 0.0;
++        if low < 0.0 {
++            step = nice_tick_step(high.max(0.0) - low, 5);
++            min = ((low - (high.max(0.0) - low) * 0.05) / step).floor() * step;
++            max = (high.max(0.0) / step).ceil() * step;
++            if high > 0.0 && high >= max * 0.9 {
++                max += step;
++            }
++        }
++        let (from, to, unit) = limits;
++        if from.is_some() || to.is_some() {
++            let (a, b) = (from.unwrap_or(min), to.unwrap_or(max));
++            if b > a {
++                (min, max) = (a, b);
++                step = nice_tick_step(max - min, 5);
++            }
++        }
++        if let Some(unit) = unit.filter(|&u| u > 0.0 && (max - min) / u <= 60.0) {
++            step = unit;
++        }
++        Span { min, max, step }
++    }
++
++    /// Where a value lies, 0 at the start of the axis and 1 at its end.
++    pub(super) fn at(&self, value: f32) -> f32 {
++        (value.clamp(self.min, self.max) - self.min) / (self.max - self.min)
++    }
++
++    pub(super) fn ticks(&self) -> impl Iterator<Item = f32> + use<> {
++        let Span { min, max, step } = *self;
++        let count = ((max - min) / step + 0.001).floor().clamp(0.0, 200.0) as usize;
++        (0..=count).map(move |i| {
++            let value = min + i as f32 * step;
++            if value.abs() < step * 0.001 { 0.0 } else { value }
++        })
++    }
++}
++
+ pub(super) fn compute_axis_range(
+     max_val: f32,
+     target_ticks: usize,
+--- a/src/pdf/charts_radar.rs
++++ b/src/pdf/charts_radar.rs
+@@ -25,7 +25,7 @@
+     let c = &chart.chart;
+     let w = chart.display_width;
+     let h = chart.display_height;
+-    let font_size = 10.0;
++    let font_size = c.sizes.axis;
+ 
+     let num_categories = c
+         .cat_axis
+@@ -52,9 +52,12 @@
+         return;
+     }
+ 
+-    let margin_right = if legend_on_right { w * 0.22 } else { w * 0.08 };
+-    let margin_bottom = if legend_on_bottom { h * 0.18 } else { h * 0.08 };
+-    let margin_top = h * 0.08;
++    // Room for the names around the web and in the legend.
++    let names = (c.series.iter()).map(|s| text_width(&s.label, c.sizes.legend, label_font));
++    let legend_w = names.fold(0.0, f32::max) + 40.0;
++    let margin_right = if legend_on_right { legend_w.max(w * 0.22) } else { w * 0.08 };
++    let margin_bottom = if legend_on_bottom { h * 0.18 } else { (h * 0.08).max(font_size + 4.0) };
++    let margin_top = super::charts::title_band(c) + (h * 0.08).max(font_size + 4.0);
+     let margin_left = w * 0.08;
+ 
+     let avail_w = w - margin_left - margin_right;
+@@ -128,7 +131,7 @@
+     }
+ 
+     if has_font {
+-        content.set_fill_gray(0.0);
++        fill_rgb(content, c.ink);
+ 
+         // Category labels at perimeter — position based on spoke angle
+         if let Some(ref cat_axis) = c.cat_axis {
+@@ -220,12 +223,14 @@
+             };
+             render_chart_legend(
+                 content,
++                c.ink,
+                 &items,
+                 placement,
+                 label_font_key,
+                 label_font,
+                 5.5,
+                 18.0,
++                c.sizes.legend,
+             );
+         }
+     }
+--- a/src/pdf/charts_radial.rs
++++ b/src/pdf/charts_radial.rs
+@@ -3,14 +3,14 @@
+ use super::canvas::Content;
+ 
+ use crate::fonts::FontEntry;
+-use crate::model::{InlineChart, LegendPosition, View3D};
++use crate::model::{Chart, InlineChart, LegendPosition, View3D};
+ 
+ use super::chart_legend::{LegendItem, LegendPlacement, SwatchStyle, render_chart_legend};
+ use super::charts::{
+     VALUE_LABEL_SINK, data_label, polygon, resolve_accent_colors, show_text, title_band,
+ };
+ use super::charts_3d::fill_strips;
+-use super::charts_format::text_width;
++use super::charts_format::{apply_number_format, text_width};
+ use super::color::fill_rgb;
+ 
+ struct RadialLayout<'a> {
+@@ -85,7 +85,7 @@
+     // area (case30, case31).
+     let max_label_w = labels
+         .iter()
+-        .map(|l| text_width(l, 10.0, label_font))
++        .map(|l| text_width(l, c.sizes.legend, label_font))
+         .fold(0.0f32, f32::max);
+     let legend_x = x + w - 9.9 - max_label_w - 8.0;
+     let left = x + 11.0;
+@@ -98,12 +98,13 @@
+     let bottom = y - h
+         + 11.0
+         + if has_legend && !legend_on_right {
+-            23.6
++            13.6 + c.sizes.legend
+         } else {
+             0.0
+         };
+     let (cx, cy) = ((left + right) / 2.0, (top + bottom) / 2.0);
+-    let radius = ((right - left).min(top - bottom) / 2.0).max(0.0);
++    let outside = if c.slice_labels.outside { 14.0 } else { 0.0 };
++    let radius = ((right - left).min(top - bottom) / 2.0 - outside).max(0.0);
+ 
+     Some(RadialLayout {
+         cx,
+@@ -152,12 +153,14 @@
+     };
+     render_chart_legend(
+         content,
++        chart.chart.ink,
+         &items,
+         placement,
+         label_font_key,
+         label_font,
+         5.274,
+         17.6,
++        chart.chart.sizes.legend,
+     );
+ }
+ 
+@@ -190,7 +193,14 @@
+             label_font,
+         );
+     } else {
+-        draw_pie_2d(content, chart, &layout, hole_pct);
++        draw_pie_2d(
++            content,
++            chart,
++            &layout,
++            hole_pct,
++            label_font_key,
++            label_font,
++        );
+     }
+     if label_font.is_some() {
+         render_radial_legend(content, chart, &layout, (x, y), label_font_key, label_font);
+@@ -204,6 +214,8 @@
+     chart: &InlineChart,
+     layout: &RadialLayout,
+     hole_pct: Option<f32>,
++    label_font_key: &str,
++    label_font: Option<&FontEntry>,
+ ) {
+     let c = &chart.chart;
+     let outer_r = layout.radius;
+@@ -244,6 +256,47 @@
+ 
+         angle -= sweep;
+     }
++
++    if label_font.is_none() {
++        return;
++    }
++    fill_rgb(content, c.slice_labels.color);
++    let mut angle = FRAC_PI_2;
++    for (i, &val) in values.iter().enumerate() {
++        let sweep = (val / total) * TAU;
++        let middle = angle - sweep / 2.0;
++        angle -= sweep;
++        let text = slice_label(c, layout, i, val);
++        if text.is_empty() || val <= 0.0 {
++            continue;
++        }
++        let tw = text_width(&text, c.sizes.labels, label_font);
++        // Outside, the label's near side touches a circle just past the pie.
++        let (r, push) = match inner_r {
++            Some(inner_r) => ((outer_r + inner_r) / 2.0, 0.0),
++            None if c.slice_labels.outside => (outer_r + 8.0, middle.cos() * tw / 2.0),
++            None => (outer_r * 0.75, 0.0),
++        };
++        show_text(
++            content,
++            label_font_key,
++            c.sizes.labels,
++            layout.cx + r * middle.cos() + push - tw / 2.0,
++            layout.cy + r * middle.sin() - VALUE_LABEL_SINK,
++            &text,
++            label_font,
++        );
++    }
++}
++
++/// What a slice says: its category, its value and its share, as asked for.
++fn slice_label(c: &Chart, layout: &RadialLayout, i: usize, val: f32) -> String {
++    let name = c.slice_labels.names.then(|| layout.labels.get(i).cloned());
++    let value = c.show_values.then(|| data_label(val, c.val_format_code.as_deref()));
++    let share = c.slice_labels.percent.as_ref();
++    let share = share.map(|f| apply_number_format(val / layout.total, f));
++    let parts: Vec<String> = [name.flatten(), value, share].into_iter().flatten().collect();
++    parts.join("; ")
+ }
+ 
+ /// A 3-D pie seen from `rotX` above: the top an ellipse `sin rotX` as tall as
+@@ -326,16 +379,19 @@
+         content.fill_nonzero();
+     }
+ 
+-    if c.show_values && label_font.is_some() {
+-        content.set_fill_gray(0.0);
+-        for (&(t0, t1), &v) in slices.iter().zip(values) {
+-            let text = data_label(v, None);
+-            let tw = text_width(&text, 10.0, label_font);
++    if label_font.is_some() {
++        fill_rgb(content, c.slice_labels.color);
++        for (i, (&(t0, t1), &v)) in slices.iter().zip(values).enumerate() {
++            let text = slice_label(c, layout, i, v);
++            if text.is_empty() {
++                continue;
++            }
++            let tw = text_width(&text, c.sizes.labels, label_font);
+             let (px, py) = at((t0 + t1) / 2.0, 0.7);
+             show_text(
+                 content,
+                 label_font_key,
+-                10.0,
++                c.sizes.labels,
+                 px - tw / 2.0,
+                 py - VALUE_LABEL_SINK,
+                 &text,
+--- a/src/pdf/charts.rs
++++ b/src/pdf/charts.rs
+@@ -13,7 +13,7 @@
+ };
+ use super::charts_3d::{Space, depth_rows, draw_bar_3d, draw_ribbons, on_page};
+ use super::charts_ex;
+-use super::charts_format::{
++use super::charts_format::{Span, 
+     apply_number_format, compute_axis_range, format_tick_label, text_width, wrap_label,
+ };
+ use super::charts_radar::render_radar;
+@@ -211,7 +211,7 @@
+         ChartType::Bar {
+             grouping: BarGrouping::Clustered,
+             ..
+-        } => c.series.len() as f32,
++        } => c.series.iter().filter(|s| !s.over).count().max(1) as f32,
+         _ => 1.0,
+     };
+     (group, group / (slots + c.gap_width_pct / 100.0))
+@@ -243,6 +243,90 @@
+     pub(super) h: f32,
+ }
+ 
++/// The series of a line chart, or those that lie over another one.
++fn draw_lines(
++    c: &Chart,
++    content: &mut Content,
++    rect: PlotRect,
++    num_categories: usize,
++    axis: Span,
++    second: Span,
++    over: bool,
++) {
++    let PlotRect {
++        x: plot_x,
++        y: plot_y,
++        w: plot_w,
++        h: plot_h,
++    } = rect;
++    let accents = resolve_accent_colors(&c.accent_colors);
++    let group_w = plot_w / num_categories as f32;
++    for (si, series) in c.series.iter().enumerate().filter(|(_, s)| s.over == over) {
++        let scale = if series.apart { second } else { axis };
++        content.set_line_width(series.line_width.unwrap_or(DEFAULT_LINE_W));
++        set_stroke_color(content, series.color);
++        let pts: Vec<(f32, f32)> = series
++            .values
++            .iter()
++            .enumerate()
++            .map(|(ci, &val)| {
++                (
++                    plot_x + (ci as f32 + 0.5) * group_w,
++                    plot_y + scale.at(val) * plot_h,
++                )
++            })
++            .collect();
++        stroke_line(content, &pts, series.smooth);
++
++        let sym = resolve_marker(series.marker, si);
++        let (color, marker_r) = marker_look(series, si, accents, sym, DEFAULT_LINE_W);
++        fill_rgb(content, color);
++        for &(lx, ly) in &pts {
++            draw_marker(content, sym, lx, ly, marker_r);
++        }
++    }
++}
++
++/// The range of the axis at the right, which `apart` series are measured on.
++fn second_span(c: &Chart) -> Span {
++    let apart = || (c.series.iter().filter(|s| s.apart)).flat_map(|s| s.values.iter().copied());
++    let (low, high) = (apart().fold(0.0, f32::min), apart().fold(0.0, f32::max));
++    let limits = (c.second.as_ref()).map_or((None, None, None), |(axis, _)| axis.limits);
++    Span::new(low, high, compute_axis_range(high, 5, 0.9), limits)
++}
++
++/// A line through points, straight from one to the next or a curve.
++fn stroke_line(content: &mut Content, pts: &[(f32, f32)], smooth: bool) {
++    if let Some(&(x0, y0)) = pts.first() {
++        content.move_to(x0, y0);
++        if pts.len() >= 2 {
++            for i in 0..pts.len() - 1 {
++                let prev = if i > 0 {
++                    pts[i - 1]
++                } else {
++                    (2.0 * pts[0].0 - pts[1].0, 2.0 * pts[0].1 - pts[1].1)
++                };
++                let next = if i + 2 < pts.len() {
++                    pts[i + 2]
++                } else {
++                    let n = pts.len() - 1;
++                    (2.0 * pts[n].0 - pts[n - 1].0, 2.0 * pts[n].1 - pts[n - 1].1)
++                };
++                let cp1x = pts[i].0 + (pts[i + 1].0 - prev.0) / 6.0;
++                let cp1y = pts[i].1 + (pts[i + 1].1 - prev.1) / 6.0;
++                let cp2x = pts[i + 1].0 - (next.0 - pts[i].0) / 6.0;
++                let cp2y = pts[i + 1].1 - (next.1 - pts[i].1) / 6.0;
++                if !smooth {
++                    content.line_to(pts[i + 1].0, pts[i + 1].1);
++                    continue;
++                }
++                content.cubic_to(cp1x, cp1y, cp2x, cp2y, pts[i + 1].0, pts[i + 1].1);
++            }
++        }
++    }
++    content.stroke();
++}
++
+ /// Render a chart's data series (bars/line/area/scatter/bubble) into the plot
+ /// rectangle. Pie/doughnut/radar use dedicated renderers and never reach here.
+ /// Split out of render_chart, which keeps axis/gridline/legend orchestration.
+@@ -251,8 +335,8 @@
+     content: &mut Content,
+     rect: PlotRect,
+     num_categories: usize,
+-    axis_max: f32,
+-    x_axis_max: f32,
++    axis: Span,
++    x_axis: Span,
+     space: Option<Space>,
+     alpha_states: &mut HashSet<u8>,
+ ) -> Vec<ValueLabel> {
+@@ -269,12 +353,14 @@
+             horizontal,
+             grouping,
+         } => {
++            let bars = c.series.iter().filter(|s| !s.over);
+             // Categories run along one side of the plot, values along the other.
+             let (cat_origin, cat_extent, val_origin, val_extent) = if horizontal {
+                 (plot_y, plot_h, plot_x, plot_w)
+             } else {
+                 (plot_x, plot_w, plot_y, plot_h)
+             };
++            let val_origin = val_origin + axis.at(0.0) * val_extent;
+             let stacked = matches!(grouping, BarGrouping::Stacked | BarGrouping::PercentStacked);
+             let is_percent_stacked = grouping == BarGrouping::PercentStacked;
+             let (group, thick) = bar_slot(c, cat_extent, num_categories);
+@@ -354,11 +440,11 @@
+                 // Each series a row further back, the first in front: draw
+                 // the back row first.
+                 let pitch = space.map_or(0.0, |s| s.view.row_pitch(thick));
+-                for (si, series) in c.series.iter().enumerate().rev() {
++                for (si, series) in c.series.iter().enumerate().rev().filter(|(_, s)| !s.over) {
+                     let z = z_front + pitch * si as f32;
+                     for ci in 0..num_categories {
+                         let val = series.values.get(ci).copied().unwrap_or(0.0);
+-                        let len = (val / axis_max) * val_extent;
++                        let len = (axis.at(val) - axis.at(0.0)) * val_extent;
+                         let pos = cat_origin + ci as f32 * group + gap / 2.0;
+                         bar(content, series.color, pos, val_origin, len, len, z);
+                         if c.show_values {
+@@ -373,16 +459,14 @@
+                 let group_pos = cat_origin + ci as f32 * group + gap / 2.0;
+                 if stacked {
+                     let cat_total = if is_percent_stacked {
+-                        c.series
+-                            .iter()
+-                            .map(|s| s.values.get(ci).copied().unwrap_or(0.0))
++                        bars.clone()
++                            .map(|s| s.values.get(ci).copied().unwrap_or(0.0).abs())
+                             .sum::<f32>()
+                     } else {
+                         0.0
+                     };
+-                    let lens: Vec<f32> = c
+-                        .series
+-                        .iter()
++                    let lens: Vec<f32> = bars
++                        .clone()
+                         .map(|series| {
+                             let raw = series.values.get(ci).copied().unwrap_or(0.0);
+                             let val = if is_percent_stacked && cat_total > 0.0 {
+@@ -390,13 +474,15 @@
+                             } else {
+                                 raw
+                             };
+-                            (val / axis_max) * val_extent
++                            val / (axis.max - axis.min) * val_extent
+                         })
+                         .collect();
+                     let stack: f32 = lens.iter().sum();
+-                    let mut cumulative = 0.0;
+-                    for (series, len) in c.series.iter().zip(lens) {
+-                        let pos = val_origin + cumulative;
++                    let (mut up, mut down) = (0.0, 0.0);
++                    for (series, len) in bars.clone().zip(lens) {
++                        // What is below zero grows downwards on its own.
++                        let cumulative = if len < 0.0 { &mut down } else { &mut up };
++                        let pos = val_origin + *cumulative;
+                         bar(content, series.color, group_pos, pos, len, stack, z_front);
+                         if c.show_values {
+                             let (along, across) = (pos + len / 2.0, group_pos + thick / 2.0);
+@@ -410,12 +496,12 @@
+                                 place: LabelPlace::Center,
+                             });
+                         }
+-                        cumulative += len;
++                        *cumulative += len;
+                     }
+                 } else {
+-                    for (si, series) in c.series.iter().enumerate() {
++                    for (si, series) in bars.clone().enumerate() {
+                         let val = series.values.get(ci).copied().unwrap_or(0.0);
+-                        let len = (val / axis_max) * val_extent;
++                        let len = (axis.at(val) - axis.at(0.0)) * val_extent;
+                         let pos = group_pos + si as f32 * thick;
+                         bar(content, series.color, pos, val_origin, len, len, z_front);
+                         if c.show_values {
+@@ -425,63 +511,19 @@
+                 }
+             }
+         }
+-        ChartType::Line | ChartType::Area if let Some(space) = space => {
+-            let area = matches!(c.chart_type, ChartType::Area);
+-            draw_ribbons(c, content, rect, num_categories, axis_max, space, area);
+-        }
+-        ChartType::Line => {
+-            let accents = resolve_accent_colors(&c.accent_colors);
+-            let group_w = plot_w / num_categories as f32;
+-            for (si, series) in c.series.iter().enumerate() {
+-                content.set_line_width(series.line_width.unwrap_or(DEFAULT_LINE_W));
+-                set_stroke_color(content, series.color);
+-                let pts: Vec<(f32, f32)> = series
+-                    .values
+-                    .iter()
+-                    .enumerate()
+-                    .map(|(ci, &val)| {
+-                        (
+-                            plot_x + (ci as f32 + 0.5) * group_w,
+-                            plot_y + (val / axis_max) * plot_h,
+-                        )
+-                    })
+-                    .collect();
+-                if let Some(&(x0, y0)) = pts.first() {
+-                    content.move_to(x0, y0);
+-                    if pts.len() >= 2 {
+-                        for i in 0..pts.len() - 1 {
+-                            let prev = if i > 0 {
+-                                pts[i - 1]
+-                            } else {
+-                                (2.0 * pts[0].0 - pts[1].0, 2.0 * pts[0].1 - pts[1].1)
+-                            };
+-                            let next = if i + 2 < pts.len() {
+-                                pts[i + 2]
+-                            } else {
+-                                let n = pts.len() - 1;
+-                                (2.0 * pts[n].0 - pts[n - 1].0, 2.0 * pts[n].1 - pts[n - 1].1)
+-                            };
+-                            let cp1x = pts[i].0 + (pts[i + 1].0 - prev.0) / 6.0;
+-                            let cp1y = pts[i].1 + (pts[i + 1].1 - prev.1) / 6.0;
+-                            let cp2x = pts[i + 1].0 - (next.0 - pts[i].0) / 6.0;
+-                            let cp2y = pts[i + 1].1 - (next.1 - pts[i].1) / 6.0;
+-                            content.cubic_to(cp1x, cp1y, cp2x, cp2y, pts[i + 1].0, pts[i + 1].1);
+-                        }
+-                    }
+-                }
+-                content.stroke();
+-
+-                let sym = resolve_marker(series.marker, si);
+-                let (color, marker_r) = marker_look(series, si, accents, sym, DEFAULT_LINE_W);
+-                fill_rgb(content, color);
+-                for &(lx, ly) in &pts {
+-                    draw_marker(content, sym, lx, ly, marker_r);
+-                }
+-            }
++        ChartType::Line | ChartType::Area { .. } if let Some(space) = space => {
++            let area = matches!(c.chart_type, ChartType::Area { .. });
++            draw_ribbons(c, content, rect, num_categories, axis.max, space, area);
+         }
+-        ChartType::Area => {
++        ChartType::Line => draw_lines(c, content, rect, num_categories, axis, axis, false),
++        ChartType::Area { stacked } => {
+             let cat_w = plot_w / (num_categories - 1).max(1) as f32;
+-            for series in &c.series {
++            // The highest sum lies behind the others.
++            let mut order: Vec<_> = c.series.iter().filter(|s| !s.over).collect();
++            if stacked {
++                order.reverse();
++            }
++            for series in order {
+                 let pts: Vec<(f32, f32)> = series
+                     .values
+                     .iter()
+@@ -489,18 +531,19 @@
+                     .map(|(ci, &val)| {
+                         (
+                             plot_x + ci as f32 * cat_w,
+-                            plot_y + (val / axis_max) * plot_h,
++                            plot_y + axis.at(val) * plot_h,
+                         )
+                     })
+                     .collect();
+ 
+                 set_color(content, series.color);
+-                content.move_to(plot_x, plot_y);
++                let floor = plot_y + axis.at(0.0) * plot_h;
++                content.move_to(plot_x, floor);
+                 for &(lx, ly) in &pts {
+                     content.line_to(lx, ly);
+                 }
+                 if let Some(&(last_x, _)) = pts.last() {
+-                    content.line_to(last_x, plot_y);
++                    content.line_to(last_x, floor);
+                 }
+                 content.close_path();
+                 content.fill_nonzero();
+@@ -517,11 +560,21 @@
+                 let sym = resolve_marker(series.marker, si);
+                 // A scatter marker's outline defaults to a hairline 0.75pt.
+                 let (color, marker_r) = marker_look(series, si, accents, sym, 0.75);
++                if series.joined && let Some(ref x_vals) = series.x_values {
++                    let pts: Vec<(f32, f32)> = (x_vals.iter().zip(&series.values))
++                        .map(|(&xv, &yv)| {
++                            (plot_x + x_axis.at(xv) * plot_w, plot_y + axis.at(yv) * plot_h)
++                        })
++                        .collect();
++                    content.set_line_width(series.line_width.unwrap_or(DEFAULT_LINE_W));
++                    set_stroke_color(content, series.color);
++                    stroke_line(content, &pts, series.smooth);
++                }
+                 fill_rgb(content, color);
+                 if let Some(ref x_vals) = series.x_values {
+                     for (&xv, &yv) in x_vals.iter().zip(series.values.iter()) {
+-                        let px = plot_x + (xv / x_axis_max) * plot_w;
+-                        let py = plot_y + (yv / axis_max) * plot_h;
++                        let px = plot_x + x_axis.at(xv) * plot_w;
++                        let py = plot_y + axis.at(yv) * plot_h;
+                         draw_marker(content, sym, px, py, marker_r);
+                     }
+                 }
+@@ -550,8 +603,8 @@
+                     for ((&xv, &yv), &bs) in
+                         x_vals.iter().zip(series.values.iter()).zip(bsizes.iter())
+                     {
+-                        let px = plot_x + (xv / x_axis_max) * plot_w;
+-                        let py = plot_y + (yv / axis_max) * plot_h;
++                        let px = plot_x + x_axis.at(xv) * plot_w;
++                        let py = plot_y + axis.at(yv) * plot_h;
+                         let r = if max_size > 0.0 {
+                             min_r + (bs / max_size).sqrt() * (max_r - min_r)
+                         } else {
+@@ -605,13 +658,17 @@
+ 
+ /// A chart title's size and place: torture_test's 18pt title sits on a
+ /// baseline 24.6pt under the chart's top, in a 30pt band above the plot.
+-const TITLE_PT: f32 = 18.0;
+-const TITLE_BASELINE: f32 = 24.6;
+-const TITLE_BAND: f32 = 30.0;
++/// Other sizes keep the proportions.
++const TITLE_BASELINE: f32 = 24.6 / 18.0;
++const TITLE_BAND: f32 = 30.0 / 18.0;
+ 
+ /// The band a chart's title takes above its plot.
+ pub(super) fn title_band(c: &Chart) -> f32 {
+-    if c.title.is_some() { TITLE_BAND } else { 0.0 }
++    if c.title.is_some() {
++        TITLE_BAND * c.title_look.size
++    } else {
++        0.0
++    }
+ }
+ /// The plot area's distance from the chart's top and right edges, and the
+ /// band a one-row legend takes under it. Word, 252pt-high probes: 10.55
+@@ -626,7 +683,9 @@
+ /// A title's rich text without run properties of its own falls back to
+ /// DrawingML's default face, not the theme's: Word draws it in Arial where
+ /// every other label takes the minor font (torture_test, probe exports).
+-pub(super) const TITLE_FONT: &str = "Arial";
++pub(super) fn title_font_key(c: &Chart) -> String {
++    crate::fonts::font_key_for(&c.title_look.face, c.title_look.bold, false)
++}
+ 
+ /// A data label's text: the value as the number format shows it, or as
+ /// written when the format is General.
+@@ -683,7 +742,7 @@
+     content.line_to(left, bottom);
+     content.stroke();
+ 
+-    content.set_fill_gray(0.0);
++    fill_rgb(content, c.ink);
+     if let Some(cat_axis) = &c.cat_axis {
+         for (ci, label) in cat_axis.labels.iter().enumerate() {
+             centered(content, ci, 0, label);
+@@ -694,7 +753,7 @@
+         let key_y = plot.y - (row + 1) as f32 * row_h + (row_h - KEY) / 2.0;
+         let color = series.color.unwrap_or([0, 0, 0]);
+         render_swatch(content, &SwatchStyle::Rect, color, left + PAD, key_y, KEY);
+-        content.set_fill_gray(0.0);
++        fill_rgb(content, c.ink);
+         let (x, y) = (left + PAD + KEY + 2.3, baseline(row));
+         show_text(content, font_key, font_size, x, y, &series.label, font);
+         for (ci, val) in series.values.iter().enumerate().take(num_categories) {
+@@ -721,7 +780,7 @@
+     let w = chart.display_width;
+     let h = chart.display_height;
+ 
+-    let font_size = 10.0;
++    let font_size = c.sizes.axis;
+     let label_font = seen_fonts.get(default_font_name);
+     let has_font = label_font.is_some();
+     let label_font_key = label_font
+@@ -759,13 +818,16 @@
+     }
+ 
+     if has_font && let Some(title) = &c.title {
+-        let (key, font) = match seen_fonts.get(TITLE_FONT) {
++        let (key, font) = match seen_fonts.get(&title_font_key(c)) {
+             Some(e) => (e.pdf_name.as_str(), Some(e)),
+             None => (label_font_key, label_font),
+         };
+-        let tw = text_width(title, TITLE_PT, font);
+-        let (tx, ty) = (x + (w - tw) / 2.0, y - TITLE_BASELINE);
+-        show_text(content, key, TITLE_PT, tx, ty, title, font);
++        let tw = text_width(title, c.title_look.size, font);
++        let (tx, ty) = (x + (w - tw) / 2.0, y - TITLE_BASELINE * c.title_look.size);
++        content.save_state();
++        fill_rgb(content, c.title_look.color);
++        show_text(content, key, c.title_look.size, tx, ty, title, font);
++        content.restore_state();
+     }
+ 
+     match c.chart_type {
+@@ -816,19 +878,33 @@
+             .map(|ci| {
+                 c.series
+                     .iter()
+-                    .map(|s| s.values.get(ci).copied().unwrap_or(0.0))
++                    .filter(|s| !s.over)
++                    .map(|s| s.values.get(ci).copied().unwrap_or(0.0).max(0.0))
+                     .sum::<f32>()
+             })
+             .fold(0.0f32, f32::max)
+     } else {
+-        c.series
+-            .iter()
+-            .flat_map(|s| s.values.iter())
+-            .copied()
+-            .fold(0.0f32, f32::max)
++        0.0
+     };
++    let alone = |s: &&crate::model::ChartSeries| !s.apart && (!is_stacked || s.over);
++    let values = || c.series.iter().filter(alone).flat_map(|s| s.values.iter()).copied();
++    let max_val = values().fold(max_val, f32::max);
++    let min_val = if is_stacked {
++        (0..num_categories)
++            .map(|ci| {
++                c.series
++                    .iter()
++                    .filter(|s| !s.over)
++                    .map(|s| s.values.get(ci).copied().unwrap_or(0.0).min(0.0))
++                    .sum::<f32>()
++            })
++            .fold(0.0f32, f32::min)
++    } else {
++        0.0
++    };
++    let min_val = values().fold(min_val, f32::min);
+ 
+-    let (tick_step, axis_max) = if is_percent_stacked {
++    let usual = if is_percent_stacked {
+         (10.0, 100.0)
+     } else if matches!(c.chart_type, ChartType::Scatter) {
+         compute_axis_range(max_val, 10, 0.98)
+@@ -839,11 +915,23 @@
+     } else {
+         compute_axis_range(max_val, 5, 0.9)
+     };
+-    if axis_max <= 0.0 {
++    let limits = |axis: &Option<crate::model::ChartAxis>| {
++        axis.as_ref()
++            .filter(|_| depth.is_none())
++            .map_or((None, None, None), |a| a.limits)
++    };
++    let low = if depth.is_some() { 0.0 } else { min_val };
++    let axis = if is_percent_stacked {
++        let start = if low < 0.0 { -100.0 } else { 0.0 };
++        Span { min: start, max: 100.0, step: if low < 0.0 { 20.0 } else { 10.0 } }
++    } else {
++        Span::new(low, max_val, usual, limits(&c.val_axis))
++    };
++    if !(axis.max > axis.min) {
+         return;
+     }
+ 
+-    let (x_axis_max, x_tick_step) = if is_scatter_like {
++    let x_axis = if is_scatter_like {
+         let x_max = c
+             .series
+             .iter()
+@@ -851,26 +939,65 @@
+             .flat_map(|xv| xv.iter())
+             .copied()
+             .fold(0.0f32, f32::max);
+-        let (xts, xam) = compute_axis_range(x_max, 5, 0.9);
+-        if xam <= 0.0 {
+-            return;
+-        }
+-        (xam, xts)
++        let x_min = c
++            .series
++            .iter()
++            .filter_map(|s| s.x_values.as_ref())
++            .flat_map(|xv| xv.iter())
++            .copied()
++            .fold(0.0f32, f32::min);
++        Span::new(x_min, x_max, compute_axis_range(x_max, 5, 0.9), limits(&c.cat_axis))
+     } else {
+-        (0.0, 0.0)
++        Span { min: 0.0, max: 1.0, step: 1.0 }
+     };
++    if !(x_axis.max > x_axis.min) {
++        return;
++    }
+ 
+     let val_fmt = c.val_format_code.as_deref();
++    let axis_fmt = c.val_axis.as_ref().map_or(val_fmt, |a| a.format.as_deref());
+     let max_tick_label = if is_percent_stacked {
+         "100%".to_string()
+     } else {
+-        format_tick_label(axis_max, tick_step, val_fmt)
++        let (first, last) = (
++            format_tick_label(axis.min, axis.step, axis_fmt),
++            format_tick_label(axis.max, axis.step, axis_fmt),
++        );
++        if first.len() > last.len() { first } else { last }
++    };
++    let labelled = |axis: &Option<crate::model::ChartAxis>| axis.as_ref().is_none_or(|a| a.labelled);
++    let val_label_w = if labelled(&c.val_axis) {
++        text_width(&max_tick_label, font_size, label_font) + 15.0
++    } else {
++        15.0
++    };
++    let second = second_span(c);
++    let second_labels: Vec<(f32, String)> = match &c.second {
++        Some((shown, format)) if shown.labelled && depth.is_none() && second.max > second.min => {
++            let text = |v| format_tick_label(v, second.step, format.as_deref());
++            second.ticks().map(|v| (second.at(v), text(v))).collect()
++        }
++        _ => Vec::new(),
++    };
++    let second_w = (second_labels.iter())
++        .map(|(_, label)| text_width(label, font_size, label_font) + 9.0)
++        .fold(0.0, f32::max);
++    // The titles of the axes: at the left and the right they stand upright.
++    let named = |axis: Option<&crate::model::ChartAxis>| {
++        (axis.filter(|_| has_font)).and_then(|a| a.title.clone())
++    };
++    let (left_title, bottom_title) = if horizontal {
++        (named(c.cat_axis.as_ref()), named(c.val_axis.as_ref()))
++    } else {
++        (named(c.val_axis.as_ref()), named(c.cat_axis.as_ref()))
+     };
+-    let val_label_w = text_width(&max_tick_label, font_size, label_font) + 15.0;
++    let right_title = named(c.second.as_ref().map(|s| &s.0));
++    let title_w = |t: &Option<(String, f32, [u8; 3])>| t.as_ref().map_or(0.0, |t| t.1 * 1.2 + 4.0);
++    let second_w = second_w + title_w(&right_title);
+ 
+     let is_point_chart = matches!(
+         c.chart_type,
+-        ChartType::Line | ChartType::Area | ChartType::Scatter | ChartType::Bubble
++        ChartType::Line | ChartType::Area { .. } | ChartType::Scatter | ChartType::Bubble
+     );
+     // Word's data table runs under the plot: a row of categories, then one
+     // per series headed by its legend key and name in a column left of it.
+@@ -879,11 +1006,11 @@
+     } else {
+         0
+     };
+-    let max_series_label_w = c
+-        .series
+-        .iter()
+-        .map(|s| text_width(&s.label, font_size, label_font))
+-        .fold(0.0f32, f32::max);
++    let widest_name = |size: f32| {
++        (c.series.iter().map(|s| text_width(&s.label, size, label_font))).fold(0.0f32, f32::max)
++    };
++    let legend_label_w = widest_name(c.sizes.legend);
++    let max_series_label_w = widest_name(font_size);
+     let table_header_w = if table_rows > 0 {
+         max_series_label_w + 13.5
+     } else {
+@@ -892,7 +1019,7 @@
+     // The axis down the left takes its widest label plus 15pt: values on a
+     // column chart, categories on a bar chart (h2d_bar/h2d_bar_long probes).
+     let cat_label_w = || {
+-        c.cat_axis.as_ref().map_or(0.0, |ax| {
++        c.cat_axis.as_ref().filter(|ax| ax.labelled).map_or(0.0, |ax| {
+             ax.labels
+                 .iter()
+                 .map(|l| text_width(l, font_size, label_font))
+@@ -911,17 +1038,17 @@
+         table_header_w + 17.0
+     } else {
+         0.0
+-    });
++    }) + title_w(&left_title);
+     // A right legend ends 9.9pt from the chart's edge, its key 8pt before
+     // its names (20pt for a line through the marker), and stands 15.6pt
+     // clear of the plot (v2d_legend_r probe, case30's line chart). A value
+     // axis along the bottom hangs half its last label past the plot.
+     let line_key = matches!(c.chart_type, ChartType::Line) && depth.is_none();
+     let key_w = LEGEND_KEY_W + if line_key { 12.0 } else { 0.0 };
+-    let legend_right_x = x + w - LEGEND_PAD_RIGHT - max_series_label_w - key_w;
++    let legend_right_x = x + w - LEGEND_PAD_RIGHT - legend_label_w - key_w;
+     let x_overhang = if is_scatter_like {
+         text_width(
+-            &format_tick_label(x_axis_max, x_tick_step, None),
++            &format_tick_label(x_axis.max, x_axis.step, None),
+             font_size,
+             label_font,
+         ) / 2.0
+@@ -929,7 +1056,7 @@
+         0.0
+     };
+     let margin_right = if legend_on_right {
+-        LEGEND_PAD_RIGHT + max_series_label_w + key_w + 15.6 + x_overhang
++        LEGEND_PAD_RIGHT + legend_label_w + key_w + 15.6 + x_overhang
+     } else if is_point_chart {
+         (w * 0.06).max(20.0)
+     } else if horizontal {
+@@ -966,10 +1093,10 @@
+         let legend_band = if legend_on_bottom { 28.6 } else { 8.0 };
+         legend_band + table_rows as f32 * table_row_h(font_size)
+     } else if legend_on_bottom {
+-        cat_label_h + 8.0 + LEGEND_BAND
++        cat_label_h + 8.0 + LEGEND_BAND + (c.sizes.legend - 10.0) * 1.2
+     } else {
+         cat_label_h + 8.0
+-    };
++    } + title_w(&bottom_title);
+ 
+     let series_names_w = depth
+         .is_some_and(|d| d.series_axis && depth_rows(c) > 1)
+@@ -981,7 +1108,7 @@
+     let margin_right = if perspective && !legend_on_right {
+         CHART_PAD_RIGHT + series_names_w.map_or(0.0, |w| w + 1.2)
+     } else {
+-        margin_right
++        margin_right + second_w
+     };
+     let plot_2d = PlotRect {
+         x: x + margin_left,
+@@ -1015,15 +1142,13 @@
+     // Gridlines and value-axis tick marks
+     if let Some(ref val_axis) = c.val_axis {
+         content.set_line_width(0.5);
+-        let num_ticks = (axis_max / tick_step).round() as usize;
+         let tick_len = 4.0;
+ 
+-        stroke_rgb(
+-            content,
+-            val_axis.gridline_color.unwrap_or(DEFAULT_AXIS_COLOR),
+-        );
+-        for i in 0..=num_ticks {
+-            let frac = (i as f32 * tick_step) / axis_max;
++        if let Some(color) = val_axis.gridline_color {
++            stroke_rgb(content, color);
++        }
++        for value in axis.ticks().filter(|_| val_axis.gridline_color.is_some()) {
++            let frac = axis.at(value);
+             // In 3-D along the left wall (a lying bar's floor) to the back,
+             // then across the back.
+             let (a, b) = if !horizontal {
+@@ -1045,9 +1170,11 @@
+             }
+         }
+ 
+-        stroke_rgb(content, val_axis.line_color.unwrap_or(DEFAULT_AXIS_COLOR));
+-        for i in 0..=num_ticks {
+-            let frac = (i as f32 * tick_step) / axis_max;
++        if let Some(color) = val_axis.line_color {
++            stroke_rgb(content, color);
++        }
++        for value in axis.ticks().filter(|_| val_axis.line_color.is_some()) {
++            let frac = axis.at(value);
+             if !horizontal {
+                 let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
+                 content.move_to(ax - tick_len, ay);
+@@ -1062,19 +1189,13 @@
+     }
+ 
+     // X-axis tick marks for category/scatter axes
+-    {
+-        let axis_color = c
+-            .cat_axis
+-            .as_ref()
+-            .and_then(|a| a.line_color)
+-            .unwrap_or(DEFAULT_AXIS_COLOR);
+-        stroke_rgb(content, axis_color);
++    if let Some(color) = c.cat_axis.as_ref().and_then(|a| a.line_color) {
++        stroke_rgb(content, color);
+         content.set_line_width(0.5);
+         let tick_len = 4.0;
+         if is_scatter_like {
+-            let num_ticks = (x_axis_max / x_tick_step).round() as usize;
+-            for i in 0..=num_ticks {
+-                let frac = (i as f32 * x_tick_step) / x_axis_max;
++            for value in x_axis.ticks() {
++                let frac = x_axis.at(value);
+                 let gx = plot_x + frac * plot_w;
+                 content.move_to(gx, plot_y - tick_len);
+                 content.line_to(gx, plot_y);
+@@ -1095,9 +1216,8 @@
+     if is_scatter_like && let Some(color) = c.cat_axis.as_ref().and_then(|a| a.gridline_color) {
+         content.set_line_width(0.5);
+         stroke_rgb(content, color);
+-        let num_ticks = (x_axis_max / x_tick_step).round() as usize;
+-        for i in 0..=num_ticks {
+-            let frac = (i as f32 * x_tick_step) / x_axis_max;
++        for value in x_axis.ticks() {
++            let frac = x_axis.at(value);
+             let gx = plot_x + frac * plot_w;
+             content.move_to(gx, plot_y);
+             content.line_to(gx, plot_y + plot_h);
+@@ -1110,11 +1230,38 @@
+         content,
+         plot,
+         num_categories,
+-        axis_max,
+-        x_axis_max,
++        axis,
++        x_axis,
+         space,
+         alpha_states,
+     );
++    if c.series.iter().any(|s| s.over) {
++        draw_lines(c, content, plot, num_categories, axis, second, true);
++    }
++    // The categories stand below the plot; a line shows where zero is.
++    if axis.min < 0.0 && axis.max > 0.0 && depth.is_none() {
++        content.set_line_width(0.75);
++        stroke_rgb(content, DEFAULT_AXIS_COLOR);
++        let zero = axis.at(0.0);
++        if horizontal {
++            let gx = plot_x + zero * plot_w;
++            polyline(content, [(gx, plot_y), (gx, plot_y + plot_h)]);
++        } else {
++            let gy = plot_y + zero * plot_h;
++            polyline(content, [(plot_x, gy), (plot_x + plot_w, gy)]);
++        }
++        content.stroke();
++    }
++
++    if let Some(color) = (c.second.as_ref()).and_then(|(axis, _)| axis.line_color)
++        && depth.is_none()
++    {
++        content.set_line_width(0.75);
++        stroke_rgb(content, color);
++        let right = plot_x + plot_w;
++        polyline(content, [(right, plot_y), (right, plot_y + plot_h)]);
++        content.stroke();
++    }
+ 
+     // Plot area border
+     content.set_line_width(0.75);
+@@ -1123,16 +1270,15 @@
+         content.rect(plot_x, plot_y, plot_w, plot_h);
+         content.stroke();
+     } else {
+-        let axis_color = c
+-            .val_axis
+-            .as_ref()
+-            .and_then(|a| a.line_color)
+-            .unwrap_or(DEFAULT_AXIS_COLOR);
+-        stroke_rgb(content, axis_color);
+         // The category wall's free edge recedes from the far end of its axis.
+         let top = (plot_x, plot_y + plot_h);
+         let end = (plot_x + plot_w, plot_y);
+         for (far, recedes) in [(top, horizontal), (end, !horizontal)] {
++            let axis = if recedes { &c.cat_axis } else { &c.val_axis };
++            let Some(color) = axis.as_ref().and_then(|a| a.line_color) else {
++                continue;
++            };
++            stroke_rgb(content, color);
+             let edge = [
+                 (plot_x, plot_y, 0.0),
+                 (far.0, far.1, 0.0),
+@@ -1145,19 +1291,17 @@
+ 
+     // Axis labels
+     if has_font {
+-        content.set_fill_gray(0.0);
++        fill_rgb(content, c.ink);
+ 
+         // Value axis tick labels
+-        let num_ticks = (axis_max / tick_step).round() as usize;
+-        for i in 0..=num_ticks {
+-            let val = i as f32 * tick_step;
++        for val in axis.ticks().filter(|_| labelled(&c.val_axis)) {
+             let label = if is_percent_stacked {
+                 format!("{}%", val as i32)
+             } else {
+-                format_tick_label(val, tick_step, val_fmt)
++                format_tick_label(val, axis.step, axis_fmt)
+             };
+             let tw = text_width(&label, font_size, label_font);
+-            let frac = val / axis_max;
++            let frac = axis.at(val);
+ 
+             let (lx, ly) = if !horizontal {
+                 let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
+@@ -1176,14 +1320,39 @@
+             );
+         }
+ 
++        let middle = plot_y + plot_h / 2.0;
++        let left = plot_x - margin_left + 4.0;
++        let right = plot_x + plot_w + second_w;
++        for (title, edge) in [(&left_title, left), (&right_title, right)] {
++            let Some((text, size, color)) = title else { continue };
++            let across = if edge > plot_x { edge - 4.0 } else { edge + size };
++            content.save_state();
++            fill_rgb(content, *color);
++            content.transform([0.0, 1.0, -1.0, 0.0, across, middle]);
++            let half = text_width(text, *size, label_font) / 2.0;
++            show_text(content, label_font_key, *size, -half, 0.0, text, label_font);
++            content.restore_state();
++        }
++        if let Some((text, size, color)) = &bottom_title {
++            let tx = plot_x + (plot_w - text_width(text, *size, label_font)) / 2.0;
++            let ty = plot_y - cat_label_h - 4.0 - size;
++            content.save_state();
++            fill_rgb(content, *color);
++            show_text(content, label_font_key, *size, tx, ty, text, label_font);
++            content.restore_state();
++        }
++
++        for (frac, label) in &second_labels {
++            let (lx, ly) = (plot_x + plot_w + 9.0, plot_y + frac * plot_h - font_size * 0.3);
++            show_text(content, label_font_key, font_size, lx, ly, label, label_font);
++        }
++
+         // X-axis tick labels for scatter/bubble
+-        if is_scatter_like {
+-            let num_x_ticks = (x_axis_max / x_tick_step).round() as usize;
+-            for i in 0..=num_x_ticks {
+-                let val = i as f32 * x_tick_step;
+-                let label = format_tick_label(val, x_tick_step, None);
++        if is_scatter_like && labelled(&c.cat_axis) {
++            for val in x_axis.ticks() {
++                let label = format_tick_label(val, x_axis.step, None);
+                 let tw = text_width(&label, font_size, label_font);
+-                let frac = val / x_axis_max;
++                let frac = x_axis.at(val);
+                 let lx = plot_x + frac * plot_w - tw / 2.0;
+                 let ly = plot_y - font_size - 8.0;
+                 show_text(
+@@ -1200,6 +1369,7 @@
+ 
+         for value_label in &value_labels {
+             let label = data_label(value_label.value, val_fmt);
++            let font_size = c.sizes.labels;
+             let tw = text_width(&label, font_size, label_font);
+             let (x, y) = value_label.at;
+             let (lx, ly) = match value_label.place {
+@@ -1267,6 +1437,7 @@
+         if !is_scatter_like
+             && table_rows == 0
+             && let Some(ref cat_axis) = c.cat_axis
++            && cat_axis.labelled
+         {
+             let label_skip = if !horizontal {
+                 let slot_w = plot_w / num_categories.max(1) as f32;
+@@ -1383,12 +1554,14 @@
+             };
+             render_chart_legend(
+                 content,
++                c.ink,
+                 &items,
+                 placement,
+                 label_font_key,
+                 label_font,
+                 5.5,
+                 17.63,
++                c.sizes.legend,
+             );
+         }
+     }
+--- a/src/pdf/emf.rs
++++ b/src/pdf/emf.rs
+@@ -278,23 +278,20 @@
+                 state.current_pt = (*x, *y);
+             }
+             LineTo(x, y) => self.line_to(&[(*x, *y)]),
+-            PolyLineTo16(pts) => {
+-                let pts: Vec<_> = pts.iter().map(|p| (p.0 as i32, p.1 as i32)).collect();
+-                self.line_to(&pts);
+-            }
+-            PolyBezierTo16(pts) => {
++            PolyLineTo(pts) => self.line_to(pts),
++            PolyBezierTo(pts) => {
+                 let open = !state.in_path;
+                 if open {
+                     self.start_at_current();
+                 }
+                 let state = &mut self.state;
+                 for triple in pts.chunks_exact(3) {
+-                    let m = |p: (i16, i16)| self.mapper.map(state, p.0 as i32, p.1 as i32);
++                    let m = |p: (i32, i32)| self.mapper.map(state, p.0, p.1);
+                     let (c1x, c1y) = m(triple[0]);
+                     let (c2x, c2y) = m(triple[1]);
+                     let (ex, ey) = m(triple[2]);
+                     self.content.cubic_to(c1x, c1y, c2x, c2y, ex, ey);
+-                    state.current_pt = (triple[2].0 as i32, triple[2].1 as i32);
++                    state.current_pt = triple[2];
+                 }
+                 if open {
+                     self.stroke();
+--- a/src/pdf/fonts.rs
++++ b/src/pdf/fonts.rs
+@@ -278,7 +278,13 @@
+                 chart_label_chars.insert('.');
+                 chart_label_chars.insert('-');
+                 chart_label_chars.insert(',');
+-                chart_label_chars.insert('%');
++                chart_label_chars.extend(['%', ';', ' ']);
++                let axes = [ic.chart.cat_axis.as_ref(), ic.chart.val_axis.as_ref()];
++                let axes = axes.into_iter().chain([ic.chart.second.as_ref().map(|s| &s.0)]);
++                let formats = axes.flatten().filter_map(|a| a.format.as_ref());
++                for format in formats.chain(ic.chart.val_format_code.as_ref()) {
++                    chart_label_chars.extend(format.chars());
++                }
+                 for series in &ic.chart.series {
+                     chart_label_chars.extend(series.label.chars());
+                 }
+@@ -287,6 +293,11 @@
+                         chart_label_chars.extend(label.chars());
+                     }
+                 }
++                let axes = [ic.chart.cat_axis.as_ref(), ic.chart.val_axis.as_ref()];
++                let axes = axes.into_iter().chain([ic.chart.second.as_ref().map(|s| &s.0)]);
++                for (title, ..) in axes.flatten().filter_map(|a| a.title.as_ref()) {
++                    chart_label_chars.extend(title.chars());
++                }
+                 for label in &ic.chart.parent_labels {
+                     chart_label_chars.extend(label.chars());
+                 }
+@@ -307,17 +318,12 @@
+                 .or_default()
+                 .extend(chart_label_chars);
+         }
+-        let title_chars: FastSet<char> = all_paras
+-            .iter()
+-            .filter_map(|p| p.inline_chart.as_ref())
+-            .filter(|ic| ic.chart.ex_text.is_none())
+-            .filter_map(|ic| ic.chart.title.as_deref())
+-            .flat_map(str::chars)
+-            .collect();
+-        if !title_chars.is_empty() {
+-            used.entry(super::charts::TITLE_FONT.to_string())
+-                .or_default()
+-                .extend(title_chars);
++        for chart in all_paras.iter().filter_map(|p| p.inline_chart.as_ref()) {
++            if let (Some(title), None) = (&chart.chart.title, &chart.chart.ex_text) {
++                used.entry(super::charts::title_font_key(&chart.chart))
++                    .or_default()
++                    .extend(title.chars());
++            }
+         }
+     }
+ 
+@@ -409,6 +415,8 @@
+     all_runs.iter().find(|r| r.math.is_some())?;
+     let (name, (data, index)) = [doc.math.font.as_str(), "Cambria Math"]
+         .into_iter()
++        // Stand-ins of the same build, for a computer without Office.
++        .chain(["STIX Two Math", "Noto Sans Math", "Latin Modern Math"])
+         .find_map(|n| {
+             Some((
+                 n,
+--- a/src/pdf/footnotes.rs
++++ b/src/pdf/footnotes.rs
+@@ -198,7 +198,7 @@
+     heights
+ }
+ 
+-fn part_height(heights: &[f32], part: &Range<usize>) -> f32 {
++pub(super) fn part_height(heights: &[f32], part: &Range<usize>) -> f32 {
+     let end = part.end.min(heights.len());
+     heights[part.start.min(end)..end].iter().sum()
+ }
+@@ -490,15 +490,53 @@
+     );
+ }
+ 
++/// The endnote lines of each page from the one the text ends on, `room` high;
++/// the pages after it are `full` high. The space after a note may overflow.
++pub(super) fn endnote_pages(
++    ids: &[u32],
++    endnotes: &HashMap<u32, Footnote>,
++    ctx: &RenderContext,
++    text_width: f32,
++    mut room: f32,
++    full: f32,
++) -> Vec<Vec<(u32, Range<usize>)>> {
++    let mut pages: Vec<Vec<(u32, Range<usize>)>> = vec![Vec::new()];
++    room -= ctx.endnote_separator.height;
++    for &id in ids {
++        let heights = footnote_line_heights(id, endnotes, ctx, text_width);
++        let trailing = endnotes
++            .get(&id)
++            .and_then(|n| n.paragraphs.last())
++            .map_or(0.0, |p| effective_space_after(p, None));
++        let mut start = 0;
++        for (i, &h) in heights.iter().enumerate() {
++            let needed = if i + 1 == heights.len() { h - trailing } else { h };
++            if needed > room + 0.01 {
++                if i > start {
++                    pages.last_mut().unwrap().push((id, start..i));
++                }
++                pages.push(Vec::new());
++                start = i;
++                room = full;
++            }
++            room -= h;
++        }
++        // The end stays open, for the space after the note.
++        pages.last_mut().unwrap().push((id, start..usize::MAX));
++    }
++    pages
++}
++
+ /// Endnotes default to `pos=docEnd`: Word flows them in the normal content
+ /// stream right after the last body block (NOT pinned to the page bottom like
+ /// footnotes). `top_y` is the body cursor below the last block.
+-/// ponytail: single-page flow only — endnotes that overflow the bottom margin
+-/// are not paginated to a new page; add when a fixture needs it.
++/// What does not fit goes on at the top of the pages after, without the rule
++/// (`endnote_pages`).
+ pub(super) fn render_endnotes_inline(
+     content: &mut Content,
+-    top_y: f32,
+-    en_ids: &[u32],
++    mut top_y: f32,
++    first_page: bool,
++    en_ids: &[(u32, Range<usize>)],
+     endnotes: &HashMap<u32, Footnote>,
+     endnote_display_order: &HashMap<u32, String>,
+     ctx: &RenderContext,
+@@ -513,21 +551,22 @@
+     // endnotes.xml's separator paragraph, laid out as the footnote one
+     // (case75: Word's rule 20.8pt below the last body baseline, the first
+     // note 13.5pt below the rule).
+-    let separator = &ctx.endnote_separator;
+-    let (rule_centre, thickness) = separator.rule;
+-    draw_note_separator(
+-        content,
+-        margin_left,
+-        top_y - rule_centre,
+-        text_width,
+-        thickness,
+-    );
+-    let fn_y = top_y - separator.height;
+-    let en_ids: Vec<(u32, Range<usize>)> = en_ids.iter().map(|&id| (id, WHOLE_NOTE)).collect();
++    if first_page {
++        let separator = &ctx.endnote_separator;
++        let (rule_centre, thickness) = separator.rule;
++        draw_note_separator(
++            content,
++            margin_left,
++            top_y - rule_centre,
++            text_width,
++            thickness,
++        );
++        top_y -= separator.height;
++    }
+     render_notes_downward(
+         content,
+-        fn_y,
+-        &en_ids,
++        top_y,
++        en_ids,
+         endnotes,
+         endnote_display_order,
+         ctx,
+--- a/src/pdf/layout.rs
++++ b/src/pdf/layout.rs
+@@ -416,6 +416,9 @@
+         })
+ }
+ 
++/// In characters: no page is wide enough for a word of this length.
++const LONGEST_WORD: usize = 2000;
++
+ /// `split_preserving_spaces` without the cache.
+ fn split_words(text: &str) -> Vec<(usize, &str)> {
+     let mut result = Vec::new();
+@@ -471,7 +474,14 @@
+         let word_end = segment.len() - trailing_bytes;
+ 
+         if word_start < word_end {
+-            result.push((pending_spaces, &segment[word_start..word_end]));
++            let mut word = &segment[word_start..word_end];
++            // Each line of a word wider than the page measures all that is
++            // left of it, so one without end is cut up here.
++            while let Some((cut, _)) = word.char_indices().nth(LONGEST_WORD) {
++                result.push((pending_spaces, &word[..cut]));
++                (pending_spaces, word) = (0, &word[cut..]);
++            }
++            result.push((pending_spaces, word));
+             pending_spaces = trailing_count;
+         } else {
+             // Segment is all spaces
+@@ -827,6 +837,8 @@
+             inline_image_rotation_deg: img.rotation_deg,
+             inline_image_alt: img.alt.clone(),
+             inline_image_decorative: img.decorative,
++            y_offset: run.position,
++            raise: run.position,
+             ..Self::blank(pdf_font, run.font_size, x_offset, width)
+         }
+     }
+@@ -1727,6 +1739,25 @@
+     Some(chunk.struck_like(run))
+ }
+ 
++/// Whether the spaces of one gap differ: "Day " + underlined spaces + " month",
++/// as forms leave room to write.
++fn mixed_gap(spaces: &[PendingSpaceRun]) -> bool {
++    spaces.windows(2).any(|w| underlines_space(w[0].run) != underlines_space(w[1].run))
++}
++
++/// The underlines of a gap at `x`, each under its own run's spaces only.
++fn space_underlines(spaces: &[PendingSpaceRun], mut x: f32, width: f32) -> Vec<WordChunk> {
++    let total: f32 = spaces.iter().map(|s| s.width).sum();
++    let scale = if total > 0.0 { width / total } else { 1.0 };
++    let mut out = Vec::new();
++    for sp in spaces {
++        let w = sp.width * scale;
++        out.extend(space_underline(Some(sp.run), sp.entry, sp.font_size, x, w));
++        x += w;
++    }
++    out
++}
++
+ /// Record `width` of spaces from `run` and add it to `pending_w`, the space
+ /// already waiting, zero when the spaces recorded before were placed.
+ fn push_pending_space<'a>(
+@@ -2332,7 +2363,20 @@
+             ..r.clone()
+         }));
+         let bare: Vec<&Run> = out[start..].iter().collect();
+-        let gap = (fit.width.unwrap_or(line_width) - segment_width(&bare, fonts)) / (n - 1) as f32;
++        let want = fit.width.unwrap_or(line_width);
++        let have = segment_width(&bare, fonts);
++        let gap = (want - have) / (n - 1) as f32;
++        // Letters too wide for the region get narrower, not on top of each
++        // other; past two thirds they could not be read, so they wrap instead.
++        if want < have * 0.66 {
++            continue;
++        }
++        if gap < 0.0 {
++            for run in &mut out[start..] {
++                run.text_scale *= want / have;
++            }
++            continue;
++        }
+         for run in &mut out[start..] {
+             run.char_spacing = gap;
+         }
+@@ -2833,7 +2877,8 @@
+                 last_space_run = Some(run);
+             }
+             let space_rtl = last_space_run.is_some_and(|r| r.rtl);
+-            let space_underlined = last_space_run.is_some_and(underlines_space);
++            let mixed = pending_space_w > 0.0 && mixed_gap(&pending_spaces);
++            let space_underlined = !mixed && last_space_run.is_some_and(underlines_space);
+             // current_chunks still holds what precedes this word on its line,
+             // so a wrap below keeps the space at the end of the finished line.
+             if std::mem::take(&mut pending_real_space) {
+@@ -3459,7 +3504,13 @@
+             // Bridge the underline across the space preceding this word when the
+             // space's own run is underlined, so a continuously-underlined run
+             // renders as one unbroken line rather than per-word segments.
+-            if !current_chunks.is_empty() && pending_space_w > 0.0 {
++            if mixed && !current_chunks.is_empty() && pending_space_w > 0.0 {
++                current_chunks.extend(space_underlines(
++                    &pending_spaces,
++                    current_x - pending_space_w,
++                    pending_space_w,
++                ));
++            } else if !current_chunks.is_empty() && pending_space_w > 0.0 {
+                 current_chunks.extend(space_underline(
+                     last_space_run,
+                     entry,
+@@ -4100,6 +4151,7 @@
+                 current_x,
+             );
+             let mut resolved_leader = stop.leader;
++            let mut wrapped = false;
+ 
+             // Explicit tab stops may legitimately target positions beyond the
+             // paragraph's right indent — TOC entries are a common case where a
+@@ -4161,6 +4213,7 @@
+                     underline_line_end(line, cjk, &pending_spaces, text_end, pending_space_w);
+                 }
+                 soft = None;
++                wrapped = true;
+                 tab_wrapped_line = true;
+                 line_reach = 0.0;
+                 current_x = 0.0;
+@@ -4181,6 +4234,16 @@
+                 prev_alignment = Some(stop.alignment);
+             }
+             drop_soft_hyphen(&mut all_chunks, soft);
++            // Spaces before the tab keep their own look; its underline starts
++            // after them.
++            let mut line_from = current_x;
++            let spaces_end = text_end + pending_space_w;
++            if pending_space_w > 0.0 && !wrapped && spaces_end <= seg_start {
++                if !all_chunks.is_empty() {
++                    all_chunks.extend(space_underlines(&pending_spaces, text_end, pending_space_w));
++                }
++                line_from = spaces_end;
++            }
+             pending_space_w = 0.0;
+             if stop.alignment != TabAlignment::Left {
+                 line_reach = line_reach.max(effective_tab_target);
+@@ -4210,7 +4273,7 @@
+             // chunk so the underline decoration pass picks it up.
+             if let Some(tab_run) = tab_run_before
+                 && tab_run.underline
+-                && seg_start > current_x + 0.01
++                && seg_start > line_from + 0.01
+             {
+                 // A tab alone on its line, only tabs and spaces up to
+                 // its break or mark, underlines at its own size, not
+@@ -4244,8 +4307,8 @@
+                     tab_run.underline_color.or(tab_run.color),
+                     tab_run.underline_style,
+                     tab_run.border.clone(),
+-                    current_x,
+-                    seg_start - current_x,
++                    line_from,
++                    seg_start - line_from,
+                 ));
+             }
+ 
+@@ -4449,7 +4512,13 @@
+                     if !auto_gap {
+                         mark_space_after(&mut all_chunks);
+                     }
+-                    if !all_chunks.is_empty() && !auto_gap {
++                    if !all_chunks.is_empty() && !auto_gap && mixed_gap(&pending_spaces) {
++                        all_chunks.extend(space_underlines(
++                            &pending_spaces,
++                            current_x,
++                            pending_space_w,
++                        ));
++                    } else if !all_chunks.is_empty() && !auto_gap {
+                         all_chunks.extend(space_underline(
+                             pending_spaces.last().map(|s| s.run),
+                             entry,
+--- a/src/pdf/line_render.rs
++++ b/src/pdf/line_render.rs
+@@ -2194,7 +2194,10 @@
+                 // An underlined space spans its whole justified gap: Word's
+                 // line runs unbroken under underlined-space-compat14-*.
+                 let deco_w = if chunk.word_space_bridge {
+-                    line.chunks.get(chunk_idx + 1).map_or(chunk.width, |next| {
++                    // Spaces that are not underlined may follow it in the gap.
++                    let next = line.chunks.get(chunk_idx + 1);
++                    let next = next.filter(|n| n.x_offset < chunk.x_offset + chunk.width + 0.01);
++                    next.map_or(chunk.width, |next| {
+                         (chunk_abs_x(chunk_idx + 1, next) - x).max(chunk.width)
+                     })
+                 } else {
+--- a/src/pdf/line_sizing.rs
++++ b/src/pdf/line_sizing.rs
+@@ -51,7 +51,7 @@
+             for c in line
+                 .chunks
+                 .iter_mut()
+-                .filter(|c| c.math.is_none() && c.raise != 0.0)
++                .filter(|c| c.math.is_none() && c.inline_image_name.is_none() && c.raise != 0.0)
+             {
+                 let drop = by_pdf_name
+                     .get(c.pdf_font.as_str())
+@@ -480,7 +480,12 @@
+             if crate::docx::is_east_asian_char(c) {
+                 Some((f.ascender_ratio?, f.line_h_ratio?))
+             } else {
+-                Some((f.plain_ascender_ratio?, f.plain_line_h_ratio?))
++                // At most Segoe UI Symbol's box, the face Word would take: a
++                // stand-in for it may be much taller.
++                let (a, l) = (f.plain_ascender_ratio?, f.plain_line_h_ratio?);
++                let below = (l - a).min(0.251);
++                let a = a.min(1.079);
++                Some((a, a + below))
+             }
+         })
+         .fold((ar, lhr - ar), |(a, d), (fa, fl)| {
+@@ -549,10 +554,15 @@
+ pub(super) fn line_max_image_h(line: &TextLine) -> f32 {
+     line.chunks
+         .iter()
+-        .map(|c| c.inline_image_height + c.inline_image_extra_height)
++        .map(|c| c.inline_image_height + c.inline_image_extra_height + picture_raise(c))
+         .fold(0.0f32, f32::max)
+ }
+ 
++/// `w:position` of a picture.
++fn picture_raise(c: &WordChunk) -> f32 {
++    if c.inline_image_name.is_some() { c.raise } else { 0.0 }
++}
++
+ /// The tallest inline picture among `runs`, wrap distances included.
+ pub(super) fn runs_max_image_h(runs: &[Run]) -> f32 {
+     runs.iter()
+@@ -793,10 +803,13 @@
+ ) -> f32 {
+     let line_pitch = line.pitch.unwrap_or(line_pitch);
+     let img_h = line_max_image_h(line);
++    // How far a lowered picture reaches below the text.
++    let lowered = line.chunks.iter().map(|c| -picture_raise(c)).fold(0.0, f32::max);
++    let lower = (lowered - descent).max(0.0);
+     if img_h > ascent && line.ref_line.is_none() {
+-        line_pitch.max(img_h + descent)
++        line_pitch.max(img_h + descent) + lower
+     } else {
+-        line_pitch
++        line_pitch + lower
+     }
+ }
+ 
+--- a/src/pdf/list_label.rs
++++ b/src/pdf/list_label.rs
+@@ -92,7 +92,7 @@
+ /// Symbol-font PUA bullet codepoints map to Unicode equivalents that any
+ /// general-purpose font can render. When the labeled font is missing or
+ /// can't encode the PUA char, fall back to these.
+-pub(super) fn symbol_pua_to_unicode(c: char) -> Option<char> {
++pub(crate) fn symbol_pua_to_unicode(c: char) -> Option<char> {
+     match c {
+         '\u{F0B7}' => Some('\u{2022}'), // •  Symbol bullet
+         '\u{F0A7}' => Some('\u{25AA}'), // ▪  Symbol filled square
+--- a/src/pdf/mod.rs
++++ b/src/pdf/mod.rs
+@@ -78,6 +78,7 @@
+     resolve_hf_for_page,
+ };
+ pub(super) use helpers::resolve_line_h;
++pub(crate) use list_label::symbol_pua_to_unicode;
+ use helpers::{
+     align_offset, auto_ascent_scale, between_space, border_band, border_box_indents, bottom_border,
+     collect_paras, draw_horizontal_rule, horizontal_border_ext, joins_border_group,
+@@ -464,8 +465,7 @@
+         ShapeFill::Solid(c) => {
+             content.save_state();
+             fill_rgb(content, *c);
+-            draw_shape_path(content, x, y, w, h, shape);
+-            content.fill_nonzero();
++            shape_path::fill_shape(content, x, y, w, h, shape);
+             content.restore_state();
+         }
+         ShapeFill::LinearGradient { stops, angle_deg } => {
+@@ -2058,6 +2058,38 @@
+     // its space_after.
+     let last_page_idx = state.pb.all_contents.len().saturating_sub(1);
+     let endnote_top_y = state.pb.slot_top - state.prev_space_after;
++    let mut endnote_parts = Vec::new();
++    if !state.pb.endnote_ids.is_empty() {
++        let (hf_si, is_first, si) = state.pb.page_section_indices[last_page_idx];
++        let num = page_number_formats(doc, &state.pb.page_section_indices)[last_page_idx].0;
++        let sp = &doc.sections[si].properties;
++        let mut bottom =
++            compute_effective_margin_bottom(&doc.sections[hf_si].properties, is_first, num, &ctx);
++        let ids = &state.pb.all_footnote_ids[last_page_idx];
++        if !ids.is_empty() {
++            bottom += ctx.note_separator.height;
++        }
++        for (id, part) in ids.iter().zip(&state.pb.all_footnote_parts[last_page_idx]) {
++            let heights =
++                footnotes::footnote_line_heights(*id, &doc.footnotes, &ctx, sp.text_width());
++            bottom += footnotes::part_height(&heights, part);
++        }
++        let next_top = effective_slot_top(sp, false, num + 1, &ctx);
++        let next_bottom = compute_effective_margin_bottom(sp, false, num + 1, &ctx);
++        endnote_parts = footnotes::endnote_pages(
++            &state.pb.endnote_ids,
++            &doc.endnotes,
++            &ctx,
++            sp.text_width(),
++            endnote_top_y - bottom,
++            next_top - next_bottom,
++        );
++        for _ in 1..endnote_parts.len() {
++            state.pb.is_first_page_of_section = false;
++            state.pb.slot_top = next_top;
++            state.pb.flush_page(si);
++        }
++    }
+     let page_numbers = page_number_formats(doc, &state.pb.page_section_indices);
+     for (page_idx, content) in state.pb.all_contents.iter_mut().enumerate() {
+         let (hf_si, is_first, si) = state.pb.page_section_indices[page_idx];
+@@ -2137,11 +2169,20 @@
+             doc.mirror_margins,
+             page_idx,
+         );
+-        if page_idx == last_page_idx && !state.pb.endnote_ids.is_empty() {
++        if page_idx >= last_page_idx
++            && let Some(parts) = endnote_parts.get(page_idx - last_page_idx)
++        {
++            let first = page_idx == last_page_idx;
++            let top = if first {
++                endnote_top_y
++            } else {
++                effective_slot_top(content_sp, false, page_numbers[page_idx].0, &ctx)
++            };
+             let tops = render_endnotes_inline(
+                 content,
+-                endnote_top_y,
+-                &state.pb.endnote_ids,
++                top,
++                first,
++                parts,
+                 &doc.endnotes,
+                 &endnote_display_order,
+                 &ctx,
+--- a/src/pdf/paragraph.rs
++++ b/src/pdf/paragraph.rs
+@@ -142,6 +142,27 @@
+         .collect()
+ }
+ 
++/// How far the alignment of a paragraph moves the boxes that alone make its
++/// line. With text or a canvas's pictures and lines beside them they stay.
++fn on_line_slack(para: &Paragraph, col_w: f32) -> f32 {
++    let share = match para.alignment {
++        crate::model::Alignment::Center => 0.5,
++        crate::model::Alignment::Right => 1.0,
++        _ => return 0.0,
++    };
++    if !super::line_sizing::is_text_empty(&para.runs)
++        || para.floating_images.iter().any(|f| f.on_line)
++        || para.connectors.iter().any(|c| c.on_line)
++    {
++        return 0.0;
++    }
++    let boxes = para.textboxes.iter().filter(|tb| tb.on_line);
++    let width = boxes
++        .map(|tb| tb.h_position.offset_or_zero() + tb.width_pt)
++        .fold(0.0, f32::max);
++    (col_w - para.indent_left - para.indent_right - width).max(0.0) * share
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn render_para_textbox(
+     tb: &crate::model::Textbox,
+@@ -153,7 +174,12 @@
+     ctx: &RenderContext,
+     pb: &mut PageBuilder,
+ ) {
+-    let tb_x = col_x + if tb.on_line { para.indent_left } else { 0.0 };
++    let tb_x = col_x
++        + if tb.on_line {
++            para.indent_left + on_line_slack(para, col_w)
++        } else {
++            0.0
++        };
+     let page = pb.all_contents.len();
+     // Each box renders into its own buffer; flush_page paints these behind or
+     // above the page's text layer sorted by relativeHeight (Word's z-order for
+@@ -605,7 +631,17 @@
+     // it draws the picture there rather than where it now flows.
+     // (anchor paragraph top, the zone's real top edge) once installed.
+     let mut lookahead: Option<(f32, f32, usize)> = None;
+-    if state.pb.float_zone.is_none() && !text_empty && !has_tabs {
++    // ponytail: not under a topAndBottom drawing of this paragraph, which
++    // pushes the lines down by a height only known below.
++    let pushed_down = para
++        .floating_images
++        .iter()
++        .any(|fi| fi.wrap_type == WrapType::TopAndBottom)
++        || para
++            .textboxes
++            .iter()
++            .any(|tb| tb.wrap_type == WrapType::TopAndBottom);
++    if state.pb.float_zone.is_none() && !text_empty && !has_tabs && !pushed_down {
+         // The anchor paragraph may carry text of its own (case41 p6, annotation
+         // #240): the anchor is its top either way. It may also sit up to three
+         // paragraphs ahead: Word places the float from the paragraphs between
+@@ -2047,7 +2083,10 @@
+     // A frame in the flow never splits: `FlowFrame` has placed it, and it
+     // runs past the bottom if it must (Word example, fixture
+     // frame-moves-shared-tall: the next block opens the next page).
+-    let in_flow_frame = flow_frame_of(para).is_some();
++    // Nor does a chart's frame of a set height: it hangs over the page's end.
++    let chart_frame = para.inline_chart.is_some()
++        && para.frame_props.as_ref().is_some_and(|fp| fp.height_exact);
++    let in_flow_frame = chart_frame || flow_frame_of(para).is_some();
+     let mut moved = false;
+     while !in_flow_frame
+         && (!at_page_top || lines.len() > 1)
+--- a/src/pdf/positioning.rs
++++ b/src/pdf/positioning.rs
+@@ -391,6 +391,9 @@
+     content.save_state();
+     stroke_rgb(content, conn.stroke_color);
+     content.set_line_width(conn.stroke_width);
++    if !conn.stroke_dash.is_empty() {
++        content.set_dash_pattern(conn.stroke_dash.iter().map(|d| d * conn.stroke_width), 0.0);
++    }
+ 
+     match &conn.connector_type {
+         ConnectorType::Line { flip_h, flip_v } => {
+@@ -413,6 +416,7 @@
+                 content.line_to(x1 - ux * tail_cut, y1 - uy * tail_cut);
+                 content.stroke();
+             }
++            content.set_dash_pattern([], 0.0);
+             draw_line_end(
+                 content,
+                 (x0, y0),
+@@ -516,7 +520,7 @@
+     w / 2.0 / sin
+ }
+ 
+-fn draw_line_end(
++pub(super) fn draw_line_end(
+     content: &mut Content,
+     (tip_x, tip_y): (f32, f32),
+     (other_x, other_y): (f32, f32),
+--- a/src/pdf/shape_path.rs
++++ b/src/pdf/shape_path.rs
+@@ -27,6 +27,23 @@
+     }
+ }
+ 
++/// Fills the shape path by path: where two of them overlap (a scroll's roll,
++/// a ribbon's folds) one must not cut a hole into the other.
++pub(super) fn fill_shape(content: &mut Content, x: f32, y: f32, w: f32, h: f32, shape: &ShapeGeometry) {
++    let Some(eval) = evaluate_shape_geometry(shape, w as f64, h as f64) else {
++        content.rect(x, y, w, h);
++        content.fill_nonzero();
++        return;
++    };
++    let any_filled = (eval.paths.iter()).any(|p| p.fill != geometry::PathFill::None);
++    for path in &eval.paths {
++        if !any_filled || path.fill != geometry::PathFill::None {
++            emit_path_commands(content, x, y, path);
++            content.fill_nonzero();
++        }
++    }
++}
++
+ /// The shape's filled outline as closed polygons in points from its
+ /// bottom-left corner, curves flattened.
+ pub(super) fn shape_polygons(shape: &ShapeGeometry, w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
+@@ -64,6 +81,32 @@
+     polygons
+ }
+ 
++/// Both ends of an outline that has them (a bent or curved connector), each
++/// with a point of the line a little before it.
++pub(super) fn open_ends(shape: &ShapeGeometry, w: f32, h: f32) -> Option<[[(f32, f32); 2]; 2]> {
++    if shape.ends.iter().all(|e| e.kind == crate::model::ArrowEnd::None) {
++        return None;
++    }
++    let eval = evaluate_shape_geometry(shape, w as f64, h as f64)?;
++    let mut points: Vec<(f64, f64)> = Vec::new();
++    for cmd in &eval.paths.iter().find(|p| p.stroke)?.commands {
++        match *cmd {
++            ResolvedCommand::MoveTo(x, y) | ResolvedCommand::LineTo(x, y) => points.push((x, y)),
++            ResolvedCommand::CubicTo { x1, y1, x2, y2, x, y } => {
++                points.extend([(x1, y1), (x2, y2), (x, y)]);
++            }
++            ResolvedCommand::Close => return None,
++        }
++    }
++    points.dedup();
++    let n = points.len();
++    if n < 2 {
++        return None;
++    }
++    let at = |i: usize| (points[i].0 as f32, points[i].1 as f32);
++    Some([[at(0), at(1)], [at(n - 1), at(n - 2)]])
++}
++
+ /// Outlines flattened to closed polygons through `at`, each curve in
+ /// `chords` straight pieces: an effect raster's curves span a few pixels.
+ /// Curves are evaluated in f64 from the pen as stored (f32).
+--- a/src/pdf/table_columns.rs
++++ b/src/pdf/table_columns.rs
+@@ -829,7 +829,7 @@
+     // sheet) and our redistribution drifts from it.
+     if table.auto_width
+         && !table.fixed_layout
+-        && ((grid_uniform && has_nested_table) || table.cells_unsized)
++        && ((grid_uniform && has_nested_table && !table.cells_twip_sized) || table.cells_unsized)
+         && let Some(avail) = fill_width.filter(|a| *a > 0.0)
+     {
+         let (minw, maxw) = content_bounds(table, fonts, cm, &min_widths);
+--- a/src/pdf/table_layout.rs
++++ b/src/pdf/table_layout.rs
+@@ -550,7 +550,7 @@
+     ecm: &CellMargins,
+ ) -> f32 {
+     match row_height {
+-        Some(h) if direction == TextDirection::BtLr && v_merge != VMerge::Restart => {
++        Some(h) if direction != TextDirection::TbRl && v_merge != VMerge::Restart => {
+             (h - ecm.top - ecm.bottom).max(0.0)
+         }
+         _ => 10000.0,
+--- a/src/pdf/table.rs
++++ b/src/pdf/table.rs
+@@ -665,13 +665,26 @@
+     tagger: Option<CellTagger<'_>>,
+     hf_sub: Option<&HfSubstitution>,
+     behind: BehindLayer<'_>,
++    exact: bool,
+ ) {
++    // Word cuts what an exact-height row has no room for.
++    let clip = exact
++        && cell_layout.text_direction == TextDirection::LrTb
++        && cell_content_h_for_valign(&cell_layout.items)
++            > effective_h - cell_layout.cm.top - cell_layout.cm.bottom + 0.5;
++    if clip {
++        content.save_state();
++        content
++            .rect(cell_x, row_top - effective_h, col_w, effective_h)
++            .clip_nonzero()
++            .end_path();
++    }
+     if !cell_has_visible_content(&cell_layout.items) {
+         if let Some(t) = tagger {
+             t.empty_para(content);
+         }
+-    } else if cell_layout.text_direction == TextDirection::BtLr {
+-        render_bottom_to_top_cell(
++    } else if cell_layout.text_direction != TextDirection::LrTb {
++        render_turned_cell(
+             content,
+             cell,
+             cell_layout,
+@@ -711,6 +724,9 @@
+             true,
+         );
+     }
++    if clip {
++        content.restore_state();
++    }
+ }
+ 
+ /// The frame of a btLr cell: a matrix rotating 90° counter-clockwise that maps
+@@ -735,7 +751,20 @@
+     (matrix, margins)
+ }
+ 
+-fn render_bottom_to_top_cell(
++/// The same for a tbRl cell without East Asian letters: turned clockwise,
++/// lines run top to bottom with their tops facing right.
++fn top_to_bottom_frame(cell_x: f32, row_top: f32, cm: &CellMargins) -> ([f32; 6], CellMargins) {
++    let matrix = [0.0, -1.0, 1.0, 0.0, cell_x, row_top];
++    let margins = CellMargins {
++        top: cm.right,
++        bottom: cm.left,
++        left: cm.top,
++        right: cm.bottom,
++    };
++    (matrix, margins)
++}
++
++fn render_turned_cell(
+     content: &mut Content,
+     cell: &crate::model::TableCell,
+     cell_layout: &CellLayout,
+@@ -748,7 +777,11 @@
+     tagger: Option<CellTagger<'_>>,
+     hf_sub: Option<&HfSubstitution>,
+ ) {
+-    let (matrix, ecm) = bottom_to_top_frame(cell_x, row_top - effective_h, col_w, &cell_layout.cm);
++    let (matrix, ecm) = if cell_layout.text_direction == TextDirection::Turned {
++        top_to_bottom_frame(cell_x, row_top, &cell_layout.cm)
++    } else {
++        bottom_to_top_frame(cell_x, row_top - effective_h, col_w, &cell_layout.cm)
++    };
+     let content_h = cell_content_h_for_valign(&cell_layout.items);
+     let v_offset = valign_offset(cell.v_align, col_w - ecm.top - ecm.bottom, content_h);
+     content.save_state();
+@@ -873,6 +906,7 @@
+                 tagger,
+                 hf_sub,
+                 behind.as_deref_mut(),
++                row.height_exact,
+             );
+         }
+ 
+@@ -1239,6 +1273,7 @@
+                 tagger,
+                 None,
+                 Some(&mut pb.behind_shapes),
++                row.height_exact,
+             );
+             if has_content {
+                 move_cell_comment_anchors(ctx, &mut pb.comment_anchors);
+--- a/src/pdf/textbox_render.rs
++++ b/src/pdf/textbox_render.rs
+@@ -552,6 +552,14 @@
+         super::shape_path::draw_shape_stroke_path(content, x, y, width, height, &tb.shape_type);
+     }
+     content.stroke();
++    let [head, tail] = tb.shape_type.ends;
++    if let Some([first, last]) = super::shape_path::open_ends(&tb.shape_type, width, height) {
++        content.set_dash_pattern([], 0.0);
++        for (end, [tip, from]) in [(head, first), (tail, last)] {
++            let at = |p: (f32, f32)| (x + p.0, y + p.1);
++            super::positioning::draw_line_end(content, at(tip), at(from), end, stroke, tb.stroke_width);
++        }
++    }
+     content.restore_state();
+ }
+ 
+@@ -765,6 +773,13 @@
+         // text below stays sharp, as in Word's export.
+         draw_padded_raster(content, &name, frame, pad);
+     } else {
++        let flipped = tb.flip != [false; 2];
++        if flipped {
++            let [sx, sy] = tb.flip.map(|f| if f { -1.0 } else { 1.0 });
++            let (cx, cy) = (tb_x + tb_w / 2.0, tb_y_top - tb_height / 2.0);
++            content.save_state();
++            content.transform([sx, 0.0, 0.0, sy, cx - sx * cx, cy - sy * cy]);
++        }
+         if let Some(ref fill) = tb.fill {
+             if let Some(alpha) = tb.fill_alpha {
+                 content.save_state();
+@@ -787,6 +802,9 @@
+         render_picture_fill(content, tb, frame, ctx);
+ 
+         stroke_textbox_outline(content, tb, tb_x, tb_y_top - tb_height, tb_w, tb_height);
++        if flipped {
++            content.restore_state();
++        }
+     }
+ 
+     let turned = rotate_about_center(content, turn, tx, ty_top, tw, th);

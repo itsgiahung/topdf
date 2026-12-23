@@ -1,0 +1,24 @@
+[package]
+name = "docxide-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+docxide-pdf = { version = "=0.23.3", default-features = false }
+getrandom = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# build.sh unpacks the crates there and applies the patches.
+[patch.crates-io]
+docxide-pdf = { path = "_scratch/docxide-pdf-0.23.3" }
+roxmltree = { path = "_scratch/roxmltree-0.21.3" }

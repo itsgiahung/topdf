@@ -1,10 +1,11 @@
 // Package topdf turns Word, Excel and PowerPoint files into PDF, old formats
-// (.doc, .xls, .ppt), .rtf and OpenDocument (.odt, .ods, .odp) included. It needs no Office, no LibreOffice and no cgo,
-// and works the same on Linux, Windows, macOS and Android.
+// (.doc, .xls, .ppt), .rtf and OpenDocument (.odt, .ods, .odp) included. It
+// needs no Office, no LibreOffice and no cgo, and works the same on Linux,
+// Windows, macOS and Android.
 //
 // Files may come from strangers: nothing outside the file is ever opened, and
-// time and memory are bounded. One conversion can take up to about 800 MB, most
-// take 300, so a server should limit how many run at once.
+// time and memory are bounded. Most conversions take about 100 MB, but the layout
+// engine alone may take up to 512, so a server should limit how many run at once.
 //
 // The first conversion of a process takes a second longer than the others.
 package topdf
@@ -19,18 +20,19 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/itsgiahung/OpenCAPT/internal/cfb"
-	"github.com/itsgiahung/OpenCAPT/internal/docxpdf"
-	"github.com/itsgiahung/OpenCAPT/internal/msdoc"
-	"github.com/itsgiahung/OpenCAPT/internal/msppt"
-	"github.com/itsgiahung/OpenCAPT/internal/msxls"
-	"github.com/itsgiahung/OpenCAPT/internal/odppptx"
-	"github.com/itsgiahung/OpenCAPT/internal/odsxlsx"
-	"github.com/itsgiahung/OpenCAPT/internal/odtdocx"
-	"github.com/itsgiahung/OpenCAPT/internal/ooxml"
-	"github.com/itsgiahung/OpenCAPT/internal/pptxdocx"
-	"github.com/itsgiahung/OpenCAPT/internal/rtfdocx"
-	"github.com/itsgiahung/OpenCAPT/internal/xlsxdocx"
+	"github.com/itsgiahung/topdf/internal/cfb"
+	"github.com/itsgiahung/topdf/internal/docxpdf"
+	"github.com/itsgiahung/topdf/internal/htmldocx"
+	"github.com/itsgiahung/topdf/internal/msdoc"
+	"github.com/itsgiahung/topdf/internal/msppt"
+	"github.com/itsgiahung/topdf/internal/msxls"
+	"github.com/itsgiahung/topdf/internal/odppptx"
+	"github.com/itsgiahung/topdf/internal/odsxlsx"
+	"github.com/itsgiahung/topdf/internal/odtdocx"
+	"github.com/itsgiahung/topdf/internal/ooxml"
+	"github.com/itsgiahung/topdf/internal/pptxdocx"
+	"github.com/itsgiahung/topdf/internal/rtfdocx"
+	"github.com/itsgiahung/topdf/internal/xlsxdocx"
 )
 
 var (
@@ -195,6 +197,8 @@ func toDocx(ctx context.Context, file []byte) (docx [][]byte, err error) {
 		next(pptxdocx.ToDocx)
 	case !z.Has("[Content_Types].xml"):
 		return nil, ErrUnsupported
+	default:
+		next(htmldocx.Expand)
 	}
 	return one(docx, out), err
 }

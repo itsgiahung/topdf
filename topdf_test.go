@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsgiahung/OpenCAPT/internal/docxpdf"
+	"github.com/itsgiahung/topdf/internal/docxpdf"
 )
 
 func zipped(parts ...string) []byte {
@@ -40,7 +40,7 @@ func TestKinds(t *testing.T) {
 		"odp": open("presentation", `<office:presentation><draw:page draw:name="1"/></office:presentation>`),
 	}
 	for _, name := range []string{"don-xin-phep.doc", "don-xin-phep.docx", "bang-diem.xlsx", "thuyet-trinh.pptx"} {
-		data, err := os.ReadFile("../internal/office/testdata/" + name)
+		data, err := os.ReadFile("testdata/" + name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,5 +120,22 @@ func TestCancelled(t *testing.T) {
 	file := []byte(`{\rtf1 ` + strings.Repeat(`a few words\par `, 20000) + `}`) // takes about a second
 	if _, err := Convert(ctx, file); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("got %v", err)
+	}
+}
+
+// A web page packed into a .docx once came out as an empty sheet.
+func TestWebPage(t *testing.T) {
+	page := func(text string) []byte {
+		return zipped("[Content_Types].xml", `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`, "word/document.xml", `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:altChunk r:id="c"/></w:body></w:document>`,
+			"word/_rels/document.xml.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="/word/a.mht"/></Relationships>`,
+			"word/a.mht", "MIME-Version: 1.0\nContent-Type: multipart/related;\n  boundary=\"b\"\n\n--b\nContent-Type: text/html\n\n<!DOCTYPE html><p>"+text+"\n--b--")
+	}
+	empty, err := Convert(t.Context(), page(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := Convert(t.Context(), page("Cộng hòa xã hội chủ nghĩa Việt Nam"))
+	if err != nil || len(full) < len(empty)+1000 { // the letters of the font
+		t.Errorf("%d bytes, empty %d: %v", len(full), len(empty), err)
 	}
 }
