@@ -19,7 +19,7 @@ CGO_ENABLED=0 go build ./cmd/topdf   # in this folder; needs only Go 1.27, no Ru
 ## As a Go package
 
 ```bash
-go get github.com/itsgiahung/topdf   # once the module is published
+go get github.com/itsgiahung/topdf
 ```
 
 ```go
