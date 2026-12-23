@@ -46,7 +46,7 @@ func TestWriteWidths(t *testing.T) {
 		}
 		tables, units := tablesOf(data), int(f.UnitsPerEm())
 		var b sfnt.Buffer
-		name := faceOf(f)
+		name := faces(bytes.NewReader(data))[0]
 		key := name.family + "\t"
 		if name.bold {
 			key += "b"

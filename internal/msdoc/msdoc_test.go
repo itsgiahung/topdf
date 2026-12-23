@@ -286,3 +286,12 @@ func TestAutoSpacing(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// Word writes 0xFFFF here in some files; a paragraph cannot be that far apart
+// (31680 twips is the most it allows).
+func TestSpacingOutOfRange(t *testing.T) {
+	p := para{}.apply(&doc{}, []byte{0x13, 0xA4, 0xFF, 0xFF, 0x14, 0xA4, 0xFF, 0xFF})
+	if p.before != 0 || p.after != 0 {
+		t.Errorf("before %d after %d", p.before, p.after)
+	}
+}

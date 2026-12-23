@@ -60,7 +60,10 @@ func (f *File) Part(name string) ([]byte, error) {
 		return nil, ErrBroken
 	}
 	defer r.Close()
-	data, err := io.ReadAll(io.LimitReader(r, f.room+1))
+	// One piece of the size the zip states saves copies; it is not believed far.
+	buf := bytes.NewBuffer(make([]byte, 0, int(min(p.UncompressedSize64, uint64(f.room), 16<<20))+bytes.MinRead))
+	_, err = buf.ReadFrom(io.LimitReader(r, f.room+1))
+	data := buf.Bytes()
 	if f.room -= int64(len(data)); f.room < 0 {
 		return nil, ErrTooBig
 	}

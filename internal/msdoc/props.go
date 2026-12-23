@@ -402,9 +402,9 @@ func (p para) apply(d *doc, list []byte) para {
 		case 0x6412:
 			p.line, p.multiple = v, cfb.U16(arg, 2) != 0
 		case 0xA413:
-			p.before = cfb.U16(arg, 0)
+			p.before = spacing(arg)
 		case 0xA414:
-			p.after = cfb.U16(arg, 0)
+			p.after = spacing(arg)
 		case 0x245B:
 			p.autoBefore = on
 		case 0x245C:
@@ -687,4 +687,13 @@ func readRow(list []byte) row {
 		}
 	})
 	return r
+}
+
+// spacing reads the space before or after a paragraph. Word allows 31680 twips
+// at most; files that hold 0xFFFF there mean none.
+func spacing(arg []byte) int {
+	if v := cfb.U16(arg, 0); v <= 31680 {
+		return int(v)
+	}
+	return 0
 }

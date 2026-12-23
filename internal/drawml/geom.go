@@ -206,13 +206,14 @@ func formulaOK(f string) bool {
 var geomNames = map[string]bool{
 	"avLst": true, "gdLst": true, "gd": true, "ahLst": true, "ahXY": true, "ahPts": true,
 	"cxnLst": true, "cxn": true, "rect": true, "pathLst": true, "path": true,
-	"moveTo": true, "lnTo": true, "cubicBezTo": true, "quadBezTo": true, "close": true, "pt": true,
+	"moveTo": true, "lnTo": true, "arcTo": true, "cubicBezTo": true, "quadBezTo": true, "close": true, "pt": true,
 }
 
 var geomAttrs = map[string]bool{
 	"x": true, "y": true, "w": true, "h": true, "name": true, "fmla": true, "ang": true,
 	"l": true, "t": true, "r": true, "b": true, "fill": true, "stroke": true,
 	"extrusionOk": true, "rect": true, "maxAdjY": true, "minAdjY": true, "adj": true,
+	"wR": true, "hR": true, "stAng": true, "swAng": true,
 }
 
 // customGeom copies a custom outline, which is numbers and formulas only.

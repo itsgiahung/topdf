@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -85,8 +86,9 @@ func compileOnce(code []byte, cache wazero.CompilationCache) (p *program, err er
 			}
 		}
 	}()
-	// More workers are little faster and need much more memory.
-	ctx := experimental.WithCompilationWorkers(context.Background(), min(2, runtime.NumCPU()))
+	// One worker: a second one halves the second or so this takes, once for each
+	// version, and needs 60 MB more.
+	ctx := experimental.WithCompilationWorkers(context.Background(), 1)
 	config := wazero.NewRuntimeConfig()
 	if runtime.GOOS == "android" && runtime.GOARCH == "arm64" {
 		// wazero would interpret there, ten times slower, though its compiler works as on Linux.
@@ -213,8 +215,9 @@ func convert(ctx context.Context, docx []byte) (pdf []byte, err error) {
 	return bytes.Clone(out), nil // the memory goes away with the module
 }
 
-// builtIn are as wide as Times New Roman, Arial, Calibri and Courier New.
-func builtIn() (out [][]byte) {
+// builtIn are as wide as Times New Roman, Arial, Calibri and Courier New. They
+// are made once; the engine gets a copy.
+var builtIn = sync.OnceValue(func() (out [][]byte) {
 	for _, family := range fonts.Families {
 		for _, bold := range []bool{false, true} {
 			upright := fonts.Bytes(family, bold, false)
@@ -224,5 +227,5 @@ func builtIn() (out [][]byte) {
 			out = append(out, upright, fonts.Bytes(family, bold, true))
 		}
 	}
-	return out
-}
+	return slices.Clip(out) // appending to it must not write into it
+})

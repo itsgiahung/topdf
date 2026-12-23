@@ -55,16 +55,7 @@ var index = sync.OnceValue(func() map[face]string {
 				return nil
 			}
 			defer file.Close()
-			all, err := sfnt.ParseCollectionReaderAt(file)
-			if err != nil {
-				return nil
-			}
-			for i := range all.NumFonts() {
-				font, err := all.Font(i)
-				if err != nil {
-					continue
-				}
-				key := faceOf(font)
+			for _, key := range faces(file) {
 				if _, ok := found[key]; !ok {
 					found[key] = path
 				}
@@ -74,18 +65,6 @@ var index = sync.OnceValue(func() map[face]string {
 	}
 	return found
 })
-
-// faceOf reads the name of a font. The style comes in the first of many
-// languages, Catalan for those of Windows, so the PostScript name helps.
-func faceOf(font *sfnt.Font) face {
-	name := func(id sfnt.NameID) string {
-		s, _ := font.Name(nil, id)
-		return strings.ToLower(s)
-	}
-	style, script := name(sfnt.NameIDSubfamily), name(sfnt.NameIDPostScript)
-	slanted := func(s string) bool { return strings.Contains(s, "italic") || strings.Contains(s, "oblique") }
-	return face{name(sfnt.NameIDFamily), strings.Contains(style, "bold") || strings.Contains(script, "-bold"), slanted(style) || slanted(script)}
-}
 
 // maxFonts bounds what is loaded for one document. A font for Chinese has 20 MB.
 const maxFonts = 96 << 20
@@ -188,6 +167,9 @@ const formulaSigns = "∈∉∅∪∩⊂⊃⇒⇔⊥∥∠∀∃∧∨∇⋅⋯�
 var mathFonts = []string{"cambria math", "stix two math", "noto sans math", "latin modern math"}
 
 func drop(left map[rune]bool, font []byte) {
+	if len(left) == 0 { // parsing a font to look for nothing costs as much
+		return
+	}
 	all, err := sfnt.ParseCollection(font)
 	if err != nil {
 		return
@@ -239,7 +221,8 @@ func asks(docx []byte) (names []string, left, rare map[rune]bool, math, vietname
 		return nil, left, rare, false, false
 	}
 	budget := int64(64 << 20)
-	var eastern []string // LibreOffice names one, of 20 MB, in every document
+	var part bytes.Buffer // one for all parts
+	var eastern []string  // LibreOffice names one, of 20 MB, in every document
 	wide := false
 	for _, f := range z.File {
 		formula := strings.HasSuffix(f.Name, ".wmf")
@@ -250,7 +233,11 @@ func asks(docx []byte) (names []string, left, rare map[rune]bool, math, vietname
 		if err != nil {
 			continue
 		}
-		text, _ := io.ReadAll(io.LimitReader(r, budget))
+		part.Reset()
+		// What the zip says of the size saves copies; it is not believed far.
+		part.Grow(int(min(f.UncompressedSize64, uint64(budget), 16<<20)) + bytes.MinRead)
+		_, _ = part.ReadFrom(io.LimitReader(r, budget))
+		text := part.Bytes()
 		r.Close()
 		budget -= int64(len(text))
 		if formula {

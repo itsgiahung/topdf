@@ -2980,7 +2980,16 @@
      }
  
      match c.chart_type {
-@@ -816,19 +881,33 @@
+@@ -809,26 +874,41 @@
+ 
+     let legend_pos = c.legend.as_ref().map(|l| l.position);
+     let legend_on_right = legend_pos == Some(LegendPosition::Right);
+-    let legend_on_bottom = legend_pos == Some(LegendPosition::Bottom);
++    // Top and left legends are drawn along the bottom too, so they need the room.
++    let legend_on_bottom = legend_pos.is_some() && !legend_on_right;
+ 
+     let max_val = if is_stacked {
+         (0..num_categories)
              .map(|ci| {
                  c.series
                      .iter()
@@ -3021,7 +3030,7 @@
          (10.0, 100.0)
      } else if matches!(c.chart_type, ChartType::Scatter) {
          compute_axis_range(max_val, 10, 0.98)
-@@ -839,11 +918,23 @@
+@@ -839,11 +919,23 @@
      } else {
          compute_axis_range(max_val, 5, 0.9)
      };
@@ -3047,7 +3056,7 @@
          let x_max = c
              .series
              .iter()
-@@ -851,26 +942,65 @@
+@@ -851,26 +943,65 @@
              .flat_map(|xv| xv.iter())
              .copied()
              .fold(0.0f32, f32::max);
@@ -3122,7 +3131,7 @@
      );
      // Word's data table runs under the plot: a row of categories, then one
      // per series headed by its legend key and name in a column left of it.
-@@ -879,11 +1009,11 @@
+@@ -879,11 +1010,11 @@
      } else {
          0
      };
@@ -3139,7 +3148,7 @@
      let table_header_w = if table_rows > 0 {
          max_series_label_w + 13.5
      } else {
-@@ -892,7 +1022,7 @@
+@@ -892,7 +1023,7 @@
      // The axis down the left takes its widest label plus 15pt: values on a
      // column chart, categories on a bar chart (h2d_bar/h2d_bar_long probes).
      let cat_label_w = || {
@@ -3148,7 +3157,7 @@
              ax.labels
                  .iter()
                  .map(|l| text_width(l, font_size, label_font))
-@@ -911,17 +1041,17 @@
+@@ -911,17 +1042,17 @@
          table_header_w + 17.0
      } else {
          0.0
@@ -3169,7 +3178,7 @@
              font_size,
              label_font,
          ) / 2.0
-@@ -929,7 +1059,7 @@
+@@ -929,7 +1060,7 @@
          0.0
      };
      let margin_right = if legend_on_right {
@@ -3178,7 +3187,7 @@
      } else if is_point_chart {
          (w * 0.06).max(20.0)
      } else if horizontal {
-@@ -938,7 +1068,13 @@
+@@ -938,7 +1069,13 @@
      } else {
          CHART_PAD_RIGHT
      };
@@ -3193,7 +3202,7 @@
  
      // Estimate plot_w for label wrapping and thinning calculations
      let plot_w_est = w - margin_left - margin_right;
-@@ -960,16 +1096,52 @@
+@@ -960,16 +1097,52 @@
          1
      };
  
@@ -3249,7 +3258,7 @@
  
      let series_names_w = depth
          .is_some_and(|d| d.series_axis && depth_rows(c) > 1)
-@@ -981,7 +1153,7 @@
+@@ -981,7 +1154,7 @@
      let margin_right = if perspective && !legend_on_right {
          CHART_PAD_RIGHT + series_names_w.map_or(0.0, |w| w + 1.2)
      } else {
@@ -3258,7 +3267,7 @@
      };
      let plot_2d = PlotRect {
          x: x + margin_left,
-@@ -1015,15 +1187,13 @@
+@@ -1015,15 +1188,13 @@
      // Gridlines and value-axis tick marks
      if let Some(ref val_axis) = c.val_axis {
          content.set_line_width(0.5);
@@ -3279,7 +3288,7 @@
              // In 3-D along the left wall (a lying bar's floor) to the back,
              // then across the back.
              let (a, b) = if !horizontal {
-@@ -1045,9 +1215,11 @@
+@@ -1045,9 +1216,11 @@
              }
          }
  
@@ -3294,7 +3303,7 @@
              if !horizontal {
                  let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
                  content.move_to(ax - tick_len, ay);
-@@ -1062,19 +1234,13 @@
+@@ -1062,19 +1235,13 @@
      }
  
      // X-axis tick marks for category/scatter axes
@@ -3318,7 +3327,7 @@
                  let gx = plot_x + frac * plot_w;
                  content.move_to(gx, plot_y - tick_len);
                  content.line_to(gx, plot_y);
-@@ -1095,9 +1261,8 @@
+@@ -1095,9 +1262,8 @@
      if is_scatter_like && let Some(color) = c.cat_axis.as_ref().and_then(|a| a.gridline_color) {
          content.set_line_width(0.5);
          stroke_rgb(content, color);
@@ -3330,7 +3339,7 @@
              let gx = plot_x + frac * plot_w;
              content.move_to(gx, plot_y);
              content.line_to(gx, plot_y + plot_h);
-@@ -1110,11 +1275,38 @@
+@@ -1110,11 +1276,38 @@
          content,
          plot,
          num_categories,
@@ -3371,7 +3380,7 @@
  
      // Plot area border
      content.set_line_width(0.75);
-@@ -1123,16 +1315,15 @@
+@@ -1123,16 +1316,15 @@
          content.rect(plot_x, plot_y, plot_w, plot_h);
          content.stroke();
      } else {
@@ -3393,7 +3402,7 @@
              let edge = [
                  (plot_x, plot_y, 0.0),
                  (far.0, far.1, 0.0),
-@@ -1145,19 +1336,17 @@
+@@ -1145,19 +1337,17 @@
  
      // Axis labels
      if has_font {
@@ -3417,7 +3426,7 @@
  
              let (lx, ly) = if !horizontal {
                  let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
-@@ -1176,14 +1365,39 @@
+@@ -1176,14 +1366,39 @@
              );
          }
  
@@ -3463,7 +3472,7 @@
                  let lx = plot_x + frac * plot_w - tw / 2.0;
                  let ly = plot_y - font_size - 8.0;
                  show_text(
-@@ -1200,6 +1414,7 @@
+@@ -1200,6 +1415,7 @@
  
          for value_label in &value_labels {
              let label = data_label(value_label.value, val_fmt);
@@ -3471,7 +3480,7 @@
              let tw = text_width(&label, font_size, label_font);
              let (x, y) = value_label.at;
              let (lx, ly) = match value_label.place {
-@@ -1267,8 +1482,33 @@
+@@ -1267,8 +1483,33 @@
          if !is_scatter_like
              && table_rows == 0
              && let Some(ref cat_axis) = c.cat_axis
@@ -3506,7 +3515,7 @@
                  let slot_w = plot_w / num_categories.max(1) as f32;
                  // Measure the widest wrapped line to decide thinning.
                  // Labels that wrap at spaces are allowed to slightly exceed the slot.
-@@ -1294,7 +1534,29 @@
+@@ -1294,7 +1535,29 @@
                  if ci % label_skip != 0 {
                      continue;
                  }
@@ -3537,7 +3546,7 @@
                      let group_w = plot_w / num_categories as f32;
                      let slot_w = group_w * label_skip as f32;
                      let (cx_center, edge_y) = at(plot_x + (ci as f32 + 0.5) * group_w, plot_y, 0.0);
-@@ -1383,12 +1645,14 @@
+@@ -1383,12 +1646,14 @@
              };
              render_chart_legend(
                  content,
@@ -4479,7 +4488,18 @@
              content.restore_state();
          }
          ShapeFill::LinearGradient { stops, angle_deg } => {
-@@ -2058,6 +2058,38 @@
+@@ -756,7 +756,9 @@
+             line.pitch,
+             advance - line.gap_after,
+             text_h,
+-        );
++        )
++        // Only leading hangs past the margin, never a picture.
++        .max(line_sizing::line_max_image_h(line));
+         if above + own_h > room - fn_acc {
+             break;
+         }
+@@ -2058,6 +2060,38 @@
      // its space_after.
      let last_page_idx = state.pb.all_contents.len().saturating_sub(1);
      let endnote_top_y = state.pb.slot_top - state.prev_space_after;
@@ -4518,7 +4538,7 @@
      let page_numbers = page_number_formats(doc, &state.pb.page_section_indices);
      for (page_idx, content) in state.pb.all_contents.iter_mut().enumerate() {
          let (hf_si, is_first, si) = state.pb.page_section_indices[page_idx];
-@@ -2137,11 +2169,20 @@
+@@ -2137,11 +2171,20 @@
              doc.mirror_margins,
              page_idx,
          );
@@ -4620,7 +4640,34 @@
      let mut moved = false;
      while !in_flow_frame
          && (!at_page_top || lines.len() > 1)
-@@ -2280,6 +2322,7 @@
+@@ -2127,6 +2169,10 @@
+         }
+ 
+         let text_would_split = lines_h > available;
++        // At the top of a page there is nowhere better to go: lines that do not
++        // all fit there break as they can, or they would run off the paper.
++        let at_top = state.pb.is_at_page_top(sp);
++        let fitted = lines_that_fit;
+         if para.widow_control {
+             // Ensure at least 2 lines remain on next page (orphan prevention)
+             if lines_that_fit > 0 && lines.len().saturating_sub(lines_that_fit) < 2 {
+@@ -2142,11 +2188,13 @@
+                 .floating_images
+                 .iter()
+                 .any(|fi| leading_full_width_picture(fi, sp, col_x, col_w, text_width));
+-        if para.keep_lines || leading_picture_keeps_text {
++        if (para.keep_lines && !at_top) || leading_picture_keeps_text {
+             lines_that_fit = 0;
++        } else if at_top && lines_that_fit == 0 {
++            lines_that_fit = fitted;
+         }
+ 
+-        let min_split_lines = if para.widow_control { 2 } else { 1 };
++        let min_split_lines = if para.widow_control && !at_top { 2 } else { 1 };
+         if lines_that_fit >= min_split_lines && lines_that_fit < lines.len() {
+             let first_part = &lines[..lines_that_fit];
+             state.pb.slot_top -= inter_gap;
+@@ -2280,6 +2328,7 @@
                      col_x,
                      col_w,
                      text_width,
@@ -4628,7 +4675,7 @@
                      split_anchor,
                      &mut state.pb.behind_shapes,
                      &mut state.pb.deferred_shapes,
-@@ -2476,6 +2519,7 @@
+@@ -2476,6 +2525,7 @@
                          rest_col_x,
                          rest_col_w,
                          text_width,
@@ -4636,7 +4683,7 @@
                          anchor,
                          &mut state.pb.behind_shapes,
                          &mut state.pb.deferred_shapes,
-@@ -2920,6 +2964,7 @@
+@@ -2920,6 +2970,7 @@
          col_x,
          col_w,
          text_width,
@@ -4644,7 +4691,7 @@
          anchor,
          &mut state.pb.behind_shapes,
          &mut state.pb.deferred_shapes,
-@@ -3070,6 +3115,7 @@
+@@ -3070,6 +3121,7 @@
                  |(_, top)| top,
              );
          let (x, y) = positioning::connector_top_left(conn, sp, col_x, col_w, text_width, top);

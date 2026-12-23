@@ -1,26 +1,41 @@
 # topdf
 
-Word, Excel and PowerPoint files to PDF: one program, or one Go package. It needs no Microsoft Office, no LibreOffice and no cgo, and runs on Linux, Windows, macOS and Android.
+[![CI](https://github.com/itsgiahung/topdf/actions/workflows/ci.yml/badge.svg)](https://github.com/itsgiahung/topdf/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/itsgiahung/topdf.svg)](https://pkg.go.dev/github.com/itsgiahung/topdf)
+[![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
-It reads `.docx`, `.xlsx`, `.pptx`, `.doc`, `.xls`, `.ppt`, `.odt`, `.ods`, `.odp` and `.rtf`. The kind is found from the content of the file, not from its name.
+**Word, Excel, PowerPoint and OpenDocument to PDF, without Office or LibreOffice.** One program or one Go package, no cgo, for Linux, Windows, macOS and Android.
 
-![A Vietnamese notice from a .doc file, a sheet with a chart and a slide, as topdf draws them](docs/samples/pages.png)
+- **10 formats**, the old `.doc` `.xls` `.ppt` too.
+- **Nothing to install** beside it: no office suite, no server, no container.
+- **Measured, not claimed:** [the numbers and how to repeat them](docs/measurements.md), the weak spots included.
 
-These pages come from the files in [docs/samples](docs/samples). [How good is it?](docs/measurements.md) has the measurements and a comparison with LibreOffice and office2pdf.
+![A Vietnamese notice from a .doc file, a payroll sheet and a slide with a chart, as topdf draws them](docs/samples/pages.png)
 
-## As a program
+<sub>Made by topdf from the three files in [docs/samples](docs/samples).</sub>
+
+| | |
+| --- | --- |
+| **Reads** | `.docx` `.doc` `.rtf` `.odt` · `.xlsx` `.xls` `.ods` · `.pptx` `.ppt` `.odp`. The kind is found from the content, not from the name. |
+| **Needs** | nothing on the machine: the layout engine and stand-in fonts are inside |
+| **Fast** | a letter in about 0.2 s, about 100 MB of memory |
+| **Safe with strangers' files** | nothing outside the file is opened, macros never run, time and memory are bounded |
+| **Vietnamese** | old `.VnTime` and `VNI-Times` text is turned to Unicode |
+
+## Install
 
 ```bash
-CGO_ENABLED=0 go build ./cmd/topdf   # in this folder; needs only Go 1.27, no Rust
-./topdf letter.doc letter.pdf
-./topdf - - < letter.doc > letter.pdf
+go install github.com/itsgiahung/topdf/cmd/topdf@latest   # needs only Go 1.27, no Rust
 ```
 
-## As a Go package
+## Use
 
 ```bash
-go get github.com/itsgiahung/topdf
+topdf letter.doc letter.pdf
+topdf - - < sheet.xlsx > sheet.pdf
 ```
+
+In a Go program (`go get github.com/itsgiahung/topdf`):
 
 ```go
 pdf, err := topdf.Convert(ctx, file) // []byte in, []byte out
@@ -33,16 +48,40 @@ case err != nil:                           // damaged, too big, or ctx ended
 
 Your program grows by about 19 MB: 9 MB of fonts, 3 MB of code and 2 MB of the Word engine, the rest is what runs the engine.
 
-## What to expect
+## How good is it?
 
-- **Time:** measured on a desktop computer: a letter 0.2 s, a sheet of 2,000 rows by 8 columns 1.6 s. The very first file takes about a second more, because the engine is turned into machine code.
-- **Memory:** about 70 to 90 MB for a letter or a few slides, 150 MB for that sheet, 350 MB for a big presentation, and 240 MB for the very first file. The engine may take 512 MB at most for one document. Limit how many run at once.
+Share of files with as many pages as the reference:
+
+| Files | topdf | LibreOffice | office2pdf |
+| --- | --- | --- | --- |
+| 70 `.docx` from the web, against Word's own PDF | **87%** | 76% | 67% |
+| 22 `.doc` from the web, against Word's own PDF | **91%** | 64% | does not read them |
+| 62 `.pptx` from the web, against PowerPoint's own PDF | 98% | 98% | 98% |
+
+On [office2pdf](https://github.com/developer0hye/office2pdf)'s own 429 test files, with LibreOffice as the reference:
+
+| Files | topdf | office2pdf |
+| --- | --- | --- |
+| 185 `.docx` | **95%** | 93% |
+| 139 `.xlsx` | **89%** | 81% |
+| 105 `.pptx` | 100% | 100% |
+
+With slides LibreOffice puts words and pictures closer to PowerPoint than topdf does. Sheets and right-to-left text are weaker than Word files. [All measurements](docs/measurements.md), with what still comes out wrong and how to repeat them.
+
+## Limits and details
+
+- **Time:** measured on a desktop computer: a letter 0.2 s, a sheet of 2,000 rows by 8 columns 1.6 s. The very first file takes one to two seconds more, because the engine is turned into machine code.
+- **Memory:** about 70 to 90 MB for a letter or a few slides, 150 MB for that sheet, 350 MB for a big presentation, and 180 MB for the very first file. The engine may take 512 MB at most for one document. Limit how many run at once.
 - **Disk:** that machine code, 20 MB, is kept in `opencapt-topdf` in the user's cache folder (`~/.cache`, `%LocalAppData%`). It can be deleted at any time, and without such a folder every new process does the work again.
 - **Strangers' files:** nothing outside the file is ever opened, macros are never run, and time and memory are bounded. `ctx` stops a conversion.
 - **Fonts:** the installed fonts are used. Without Office's fonts, Liberation and Carlito stand in for Times New Roman, Arial, Courier New and Calibri, with the same widths; both are built in. About 30 other fonts of Windows and Office (Cambria, Verdana, Tahoma, Segoe UI, Aptos…) get a stand-in made on the spot: a free font with the letter widths and line heights of the real one, so lines and pages end where they do in Word. Bullets and ticks of Symbol and Wingdings are fitted the same way.
-- **Likeness:** on 70 Word files from the web that it had not been developed with, 87% have as many pages as the PDF Word made of them and 70% of the words stand at the same place (LibreOffice: 76% and 55%). On the 119 it was developed with, it is 96% and 90%. Slides are a little further off than with LibreOffice. Right-to-left text is the weakest: see [the measurements](docs/measurements.md).
 
-Not drawn, or only roughly: pictures in Word files that a web site made of a web page, SmartArt without its saved picture, 3-D charts in PowerPoint and Excel files, and several chart kinds in one chart other than lines over bars or areas.
+Not drawn, or only roughly:
+
+- hatched and patterned fills (a plain colour stands in), dashed outlines of some shapes;
+- some ring, radar and bubble charts, 3-D charts in PowerPoint and Excel files, and several chart kinds in one chart other than lines over bars or areas;
+- SmartArt without its saved picture, and pictures in Word files that a web site made of a web page;
+- on a Word page with comments, floating drawings are not shrunk along with the text.
 
 Text in the old Vietnamese fonts (`.VnTime`, `VNI-Times`) needs no font installed: it is turned to Unicode and drawn as Times New Roman, Arial or Courier New.
 
@@ -59,7 +98,13 @@ Everything becomes a `.docx`, which [docxide-pdf](https://crates.io/crates/docxi
 | `internal/docxpdf` | `.docx` into PDF |
 | `internal/docxpdf/wasm` | how the engine is built: `build.sh` makes `docxide.wasm.gz`, our changes are in `docxide.patch` and `roxmltree.patch`; change docxide-pdf under `_scratch`, then run `mkpatch.sh` and `build.sh` |
 
-`go test ./...` runs all tests.
+`go test ./...` runs all tests. [testdata/features](testdata/features) holds the same made-up content in all ten formats, with many features each; `make.py` there writes them again.
+
+## Project
+
+[Changes](CHANGELOG.md) · [How to contribute](CONTRIBUTING.md) · [Reporting a security fault](SECURITY.md)
+
+topdf is young: versions below 1.0 may change the API.
 
 ## A file comes out wrong?
 

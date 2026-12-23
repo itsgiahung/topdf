@@ -97,7 +97,32 @@ For these files we have no PDFs from Office, so the numbers say how close a prog
 
 On slides the two are equal. The 12 Vietnamese files that office2pdf refuses all stop with the same message ("Failed to parse float") and look like the work of one program, so they are one fault, not twelve.
 
-`.odt`, `.ods`, `.odp` and `.rtf` have tests, but no table like this yet.
+## office2pdf's own test files
+
+The files another converter is developed against: every `.docx`, `.xlsx` and `.pptx` under `tests/fixtures` of [office2pdf](https://github.com/developer0hye/office2pdf) (many come from Apache POI's tests). The reference is LibreOffice. 429 files; 54 more are left out because LibreOffice makes no PDF of them.
+
+| Files | | Converted | Pages | Words | Look |
+| --- | --- | --- | --- | --- | --- |
+| 185 `.docx` | **topdf** | 183 | 95.1% | 96.7% | 0.675 |
+| | office2pdf | 181 | 93.0% | 95.3% | 0.605 |
+| 139 `.xlsx` | **topdf** | 136 | 88.5% | 89.9% | 0.525 |
+| | office2pdf | 135 | 80.6% | 86.9% | 0.318 |
+| 105 `.pptx` | **topdf** | 105 | 100% | 97.2% | 0.742 |
+| | office2pdf | 105 | 100% | 95.8% | 0.764 |
+
+office2pdf draws these slides a little closer to LibreOffice. It also needs less memory (see below).
+
+## OpenDocument files, against LibreOffice
+
+Files from LibreOffice's own tests, 80 of each kind picked at random (78 `.odt` and 79 `.ods` had a LibreOffice PDF). OpenDocument is LibreOffice's own format, and many of these files hold a rare case on purpose. office2pdf does not read these kinds.
+
+| Files | Converted | Pages | Words | Look |
+| --- | --- | --- | --- | --- |
+| 78 `.odt` | 77 | 94.9% | 89.7% | 0.575 |
+| 79 `.ods` | 78 | 92.4% | 81.7% | 0.423 |
+| 80 `.odp` | 80 | 100% | 88.0% | 0.557 |
+
+`.ods` is the weakest of the three. `.rtf` has tests, but no table yet.
 
 ## Time and memory
 
@@ -109,7 +134,7 @@ The 120 Word files above, a new process for each file, three at a time:
 | office2pdf | 0.52 s | 3.7 s | **53 MB** | 351 MB |
 | LibreOffice | 1.54 s | 2.8 s | 227 MB | 434 MB |
 
-The very first file after installing takes topdf about a second longer. LibreOffice can also convert many files in one process, which is faster than this.
+The very first file after installing takes topdf one to two seconds longer. The times and memory in this table are those of v0.1.3; v0.1.4 reads installed fonts faster and needs less memory for the very first file. LibreOffice can also convert many files in one process, which is faster than this.
 
 ### At rest and at work
 

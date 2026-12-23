@@ -21,6 +21,9 @@ func join(files [][]byte) ([]byte, error) {
 		return files[0], nil
 	}
 	out := bytes.NewBufferString("%PDF-1.7\n%\x80\x80\x80\x80\n")
+	for _, file := range files {
+		out.Grow(len(file)) // about as long as all of them together
+	}
 	at := []int{0, 0, 0} // where objects stand; 1 is the catalog, 2 the root of the pages
 	add := func(n int, body []byte) {
 		at[n] = out.Len()
