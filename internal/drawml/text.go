@@ -407,7 +407,7 @@ type numbering struct {
 	kind [9]string
 }
 
-// bulletRun writes the mark of a paragraph, followed by a tab. The mark takes
+// bulletRun writes the mark of a paragraph and the tab after it. The mark takes
 // its colour and its share of the size of the text it starts.
 func (c *Context) bulletRun(ch chain, size int64, text, colour string, scale int64, symbol bool) string {
 	if text == "" {
@@ -437,7 +437,13 @@ func (c *Context) bulletRun(ch chain, size int64, text, colour string, scale int
 		}
 		r.sz = max(1, min(size, size*pct/100000)*share/100*scale/100000)
 	}
-	return `<w:r>` + c.rPrXML(r, colour, scale) + textRuns(text) + `<w:tab/></w:r>`
+	// With no hanging indent the text starts right after the mark; a tab would
+	// move it to the next stop and wrap the lines early.
+	tab := `<w:tab/>`
+	if n := ch.node("indent"); n == nil || intOf(n, "indent", 0) == 0 {
+		tab = ""
+	}
+	return `<w:r>` + c.rPrXML(r, colour, scale) + textRuns(text) + tab + `</w:r>`
 }
 
 // textSize gives the size of the text of a paragraph, in hundredths of a point.

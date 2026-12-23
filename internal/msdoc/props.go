@@ -320,6 +320,8 @@ type para struct {
 	depth                      int
 	drop, dropGap              int // the kind of drop cap and its lines, and the text's distance
 	row                        []byte
+	frame                      place // of a paragraph that stands apart, such as a page number
+	frameWidth                 int
 }
 
 // place is where a floating table stands, and how far text keeps off.
@@ -331,7 +333,12 @@ type place struct {
 
 // xml gives the attributes of w:tblpPr that say where.
 func (p place) xml() string {
-	names := [...]string{"vertAnchor", "horzAnchor", "tblpX", "tblpY", "tblpXSpec", "tblpYSpec"}
+	return p.attrs("vertAnchor", "horzAnchor", "tblpX", "tblpY", "tblpXSpec", "tblpYSpec")
+}
+
+// attrs says where, under the names of the element that asks: the two
+// anchors, the two distances and the two alignments.
+func (p place) attrs(names ...string) string {
 	var b strings.Builder
 	if v := p.code >> 4 & 3; v < 3 {
 		fmt.Fprintf(&b, ` w:%s="%s"`, names[0], [...]string{"margin", "page", "text"}[v])
@@ -408,6 +415,14 @@ func (p para) apply(d *doc, list []byte) para {
 			p.drop = cfb.U16(arg, 0)
 		case 0x246D:
 			p.tight = on
+		case 0x261B:
+			p.frame.code = cfb.U8(arg, 0)
+		case 0x8418:
+			p.frame.x = v
+		case 0x8419:
+			p.frame.y = v
+		case 0x841A:
+			p.frameWidth = cfb.U16(arg, 0)
 		case 0xC60D, 0xC615:
 			at := 1
 			n, width := cfb.U8(arg, at), 2
@@ -469,6 +484,13 @@ func (p para) xml(d *doc, mark string) string {
 		fmt.Fprintf(&b, `<w:framePr w:dropCap="%s" w:lines="%d" w:hSpace="%d" w:wrap="around" w:vAnchor="text" w:hAnchor="%s"/>`,
 			[...]string{"", "drop", "margin"}[kind], max(1, p.drop>>3&31), p.dropGap, [...]string{"", "text", "page"}[kind])
 	}
+	if (p.frame.x != 0 || p.frame.y != 0) && p.drop&7 == 0 && !p.inTable {
+		b.WriteString(`<w:framePr w:wrap="around"`)
+		if p.frameWidth > 0 {
+			fmt.Fprintf(&b, ` w:w="%d"`, p.frameWidth)
+		}
+		b.WriteString(p.frame.attrs("vAnchor", "hAnchor", "x", "y", "xAlign", "yAlign") + "/>")
+	}
 	if p.list > 0 && p.list < 0x7FF {
 		fmt.Fprintf(&b, `<w:numPr><w:ilvl w:val="%d"/><w:numId w:val="%d"/></w:numPr>`, min(p.level, 8), d.listNumber(p.list))
 	}
@@ -486,13 +508,15 @@ func (p para) xml(d *doc, mark string) string {
 		b.WriteString("</w:tabs>")
 	}
 	before, after := p.before, p.after
+	auto := ""
 	if p.autoBefore {
-		before = 280
+		before, auto = 280, ` w:beforeAutospacing="1"`
 	}
 	if p.autoAfter {
-		after = 280
+		after, auto = 280, auto+` w:afterAutospacing="1"`
 	}
-	fmt.Fprintf(&b, `<w:spacing w:before="%d" w:after="%d"`, before, after)
+	// Said as automatic too, so that items of one list close up as in Word.
+	fmt.Fprintf(&b, `<w:spacing w:before="%d" w:after="%d"%s`, before, after, auto)
 	switch {
 	case p.line == 0:
 		b.WriteString(` w:line="240" w:lineRule="auto"/>`)

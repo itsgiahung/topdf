@@ -272,6 +272,20 @@ func TestEmbeddedObject(t *testing.T) {
 	}
 }
 
+// One page wide and as many tall as needed: the page breaks still count.
+func TestBreaksWhenFittedWide(t *testing.T) {
+	file := workbook(`<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData>`+
+		`<pageSetup fitToHeight="0"/><rowBreaks><brk id="1"/></rowBreaks>`, nil)
+	docs, err := ToDocx(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := convert(t, file)
+	if len(docs) != 1 || strings.Count(s[0], "<w:sectPr")+strings.Count(s[0], `w:type="page"`)+strings.Count(s[0], "<w:pageBreakBefore") < 2 {
+		t.Errorf("no second page: %s", s[0])
+	}
+}
+
 func TestPassword(t *testing.T) {
 	if _, err := ToDocx([]byte("\xd0\xcf\x11\xe0 and so on")); !errors.Is(err, ErrPassword) {
 		t.Error(err)

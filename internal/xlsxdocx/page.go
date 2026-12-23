@@ -147,7 +147,14 @@ func (s *sheet) pages(room int) (out []*page) {
 	}
 	scale, rowBreaks, colBreaks := s.scale, s.rowBreaks, s.colBreak
 	if scale == 0 {
-		scale, rowBreaks, colBreaks = s.fit(areas), nil, nil
+		// Excel keeps the page breaks of a direction that is not fitted.
+		scale = s.fit(areas)
+		if s.fitTall > 0 {
+			rowBreaks = nil
+		}
+		if s.fitWide > 0 {
+			colBreaks = nil
+		}
 	}
 	tried := 0
 	for _, a := range areas {

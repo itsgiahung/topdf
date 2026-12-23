@@ -502,3 +502,14 @@ func TestBulletFont(t *testing.T) {
 	want(t, c.bulletRun(ch, 2000, "•", "", 100000, false), `w:ascii="Arial"`)
 	want(t, c.bulletRun(ch, 2000, "■", "", 100000, true), `<w:sz w:val="40"/>`)
 }
+
+// Text follows the mark at once unless the paragraph has an indent for it.
+func TestBulletWithoutIndent(t *testing.T) {
+	c := newContext(t, nil)
+	for indent, tab := range map[string]bool{"": false, "0": false, "-342900": true} {
+		ch := chain{pPr: readTree(`<pPr indent="` + indent + `"/>`)}
+		if got := c.bulletRun(ch, 2000, "•", "", 100000, false); strings.Contains(got, "<w:tab/>") != tab {
+			t.Errorf("indent %q: %s", indent, got)
+		}
+	}
+}

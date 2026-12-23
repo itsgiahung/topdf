@@ -265,3 +265,24 @@ func TestSpacingListsColumns(t *testing.T) {
 		t.Error(cols)
 	}
 }
+
+// A page number stands apart from its paragraph's place, at the right.
+func TestFramedParagraph(t *testing.T) {
+	d := &doc{}
+	list := []byte{0x1B, 0x26, 0x20, 0x18, 0x84, 0xF8, 0xFF} // text, and x = right
+	got := para{}.apply(d, list).xml(d, "")
+	if want := `<w:framePr w:wrap="around" w:vAnchor="text" w:hAnchor="text" w:xAlign="right"`; !strings.Contains(got, want) {
+		t.Errorf("no %s in %s", want, got)
+	}
+	if got := (para{}).xml(d, ""); strings.Contains(got, "framePr") {
+		t.Error(got)
+	}
+}
+
+// Automatic spacing is named, or list items stand a blank line apart.
+func TestAutoSpacing(t *testing.T) {
+	got := para{autoBefore: true, autoAfter: true}.xml(&doc{}, "")
+	if !strings.Contains(got, `w:beforeAutospacing="1" w:afterAutospacing="1"`) {
+		t.Error(got)
+	}
+}
