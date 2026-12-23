@@ -12,6 +12,8 @@ import (
 type drawing struct {
 	node       *ooxml.Node
 	x, y, w, h float64
+	cells      bool   // from one cell to another
+	image      string // the part of a picture, when there is no node
 }
 
 func (s *sheet) readDrawings(part string) error {
@@ -40,7 +42,7 @@ func (s *sheet) readDrawings(part string) error {
 		case "twoCellAnchor":
 			d.x, d.y = s.corner(n.Kid("from"))
 			x, y := s.corner(n.Kid("to"))
-			d.w, d.h = x-d.x, y-d.y
+			d.w, d.h, d.cells = x-d.x, y-d.y, true
 		default:
 			continue
 		}
@@ -108,7 +110,16 @@ func (p *page) draw(over *strings.Builder) string {
 		}
 		at := drawml.Box{X: int64((p.left + dx + (d.x-x0)*p.scale) * 12700), Y: int64((p.top + dy + (d.y-y0)*p.scale) * 12700),
 			W: int64(d.w * p.scale * 12700), H: int64(d.h * p.scale * 12700)}
-		runs, frame, err := c.Draw(d.node, at)
+		if d.cells && drawml.OnSide(d.node) { // anchored by the box one sees
+			at = drawml.Box{X: at.X + (at.W-at.H)/2, Y: at.Y + (at.H-at.W)/2, W: at.H, H: at.W}
+		}
+		var runs, frame string
+		var err error
+		if d.node == nil {
+			runs = c.Picture(d.image, at)
+		} else {
+			runs, frame, err = c.Draw(d.node, at)
+		}
 		if err != nil {
 			continue // one that cannot be drawn leaves the others alone
 		}
@@ -149,4 +160,51 @@ func (b *book) values(ref string) (out []string, format string, numbers bool) {
 		}
 	}
 	return out, format, numbers
+}
+
+// readObjects finds the files put into a sheet (PDF, formula, Visio drawing…).
+// Each shows as a picture that the old drawing of the sheet places, from cell
+// to cell, the way into a cell in pixels.
+func (s *sheet) readObjects(part string) error {
+	if part == "" {
+		return nil
+	}
+	root, err := s.b.f.XML(part)
+	if err != nil {
+		return nil // VML need not be XML; the page prints without the picture
+	}
+	rels, err := s.b.f.Rels(part)
+	if err != nil {
+		return err
+	}
+	for _, n := range root.All("shape") {
+		data := n.Kid("ClientData")
+		image := rels[n.Kid("imagedata").RID("relid")].Target
+		if image == "" || data.Attr("ObjectType") != "Pict" || data.Kid("PrintObject") != nil && strings.EqualFold(strings.TrimSpace(data.Kid("PrintObject").Text), "False") || len(s.drawings) == 2000 {
+			continue
+		}
+		var at [8]float64
+		anchor := data.Kid("Anchor")
+		if anchor == nil {
+			continue
+		}
+		fields := strings.Split(anchor.Text, ",")
+		if len(fields) != len(at) {
+			continue
+		}
+		for i, f := range fields {
+			v, _ := strconv.Atoi(strings.TrimSpace(f))
+			at[i] = float64(max(0, v))
+		}
+		place := func(col, dx, row, dy float64) (x, y float64) {
+			c, r := int(min(maxCol, col+1)), int(min(maxRow, row+1))
+			return s.colX[c] + min(s.width(c), dx*0.75), s.rowY(r) + min(s.height(r), dy*0.75)
+		}
+		x, y := place(at[0], at[1], at[2], at[3])
+		x1, y1 := place(at[4], at[5], at[6], at[7])
+		if x1 > x && y1 > y {
+			s.drawings = append(s.drawings, drawing{image: image, x: x, y: y, w: x1 - x, h: y1 - y})
+		}
+	}
+	return nil
 }

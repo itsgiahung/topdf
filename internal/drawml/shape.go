@@ -189,3 +189,18 @@ func (c *Context) preview(n *ooxml.Node, box Box) error {
 	}
 	return nil
 }
+
+// Picture puts the picture of a part at a place.
+func (c *Context) Picture(part string, box Box) (runs string) {
+	data, err := c.File.Part(part)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	id := c.Doc.Picture(part, data)
+	if id == "" {
+		return ""
+	}
+	c.buf.Reset()
+	c.add(c.anchor(box, c.pictureXML(box, id, "", "", "")), "")
+	return c.buf.String()
+}

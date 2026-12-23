@@ -116,14 +116,20 @@ func (c *Context) group(n *ooxml.Node, box Box, fill *ooxml.Node) error {
 		case "nvGrpSpPr", "grpSpPr", "xfrm":
 			continue
 		}
-		x := xfrmOf(k)
-		quarter := (x.Int("rot", 0)%fullTurn + fullTurn) % fullTurn / (fullTurn / 8)
-		child := f.spin(f.mapBox(place(x, Box{}), quarter == 1 || quarter == 2 || quarter == 5 || quarter == 6))
+		child := f.spin(f.mapBox(place(xfrmOf(k), Box{}), OnSide(k)))
 		if err := c.element(k, child, fill); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// OnSide tells whether an element is turned nearer to a quarter turn than to
+// none or a half. Office then gives its box in a group or on a sheet as one
+// sees it, with width and height changed round.
+func OnSide(n *ooxml.Node) bool {
+	quarter := (xfrmOf(n).Int("rot", 0)%fullTurn + fullTurn) % fullTurn / (fullTurn / 8)
+	return quarter == 1 || quarter == 2 || quarter == 5 || quarter == 6
 }
 
 // xfrmOf gives the a:xfrm that holds the place of an element.

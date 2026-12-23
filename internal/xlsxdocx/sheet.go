@@ -120,6 +120,9 @@ func (b *book) readSheet(rel ooxml.Rel, area, titles string) (*sheet, error) {
 	if err := s.readHeadPics(rels[root.Kid("legacyDrawingHF").RID("id")].Target); err != nil {
 		return nil, err
 	}
+	if err := s.readObjects(rels[root.Kid("legacyDrawing").RID("id")].Target); err != nil {
+		return nil, err
+	}
 	return s, s.readDrawings(rels[root.Kid("drawing").RID("id")].Target)
 }
 

@@ -6,6 +6,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"math/rand"
 	"path"
@@ -227,6 +229,47 @@ func TestDrawings(t *testing.T) {
 		}
 	}
 	t.Error("no chart")
+}
+
+// Excel anchors a shape lying on its side by the box one sees, not by its own.
+func TestShapeOnItsSide(t *testing.T) {
+	size := regexp.MustCompile(`<wp:extent cx="(\d+)" cy="(\d+)"`)
+	extent := func(rot string) []string {
+		body := one(t, `<sheetData/><drawing r:id="d"/>`, parts{
+			"xl/worksheets/_rels/s1.xml.rels": `<Relationships><Relationship Id="d" Type="x/drawing" Target="../drawings/d.xml"/></Relationships>`,
+			"xl/drawings/d.xml":               fmt.Sprintf(drawn, `<xdr:sp><xdr:spPr><a:xfrm rot="`+rot+`"/><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill></xdr:spPr></xdr:sp>`),
+		})
+		m := size.FindStringSubmatch(body)
+		if m == nil {
+			t.Fatal("no shape in ", body)
+		}
+		return m[1:]
+	}
+	flat, side := extent("0"), extent("5400000")
+	if flat[0] != side[1] || flat[1] != side[0] || flat[0] == flat[1] {
+		t.Errorf("standing %v, on its side %v", flat, side)
+	}
+}
+
+// A file put into a sheet shows as the picture kept for it, which only the old
+// drawing of the sheet places.
+func TestEmbeddedObject(t *testing.T) {
+	var pic bytes.Buffer
+	if err := png.Encode(&pic, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	for shown, extra := range map[bool]string{true: "", false: "<x:PrintObject>False</x:PrintObject>"} {
+		body := one(t, `<sheetData/><legacyDrawing r:id="v"/>`, parts{
+			"xl/worksheets/_rels/s1.xml.rels": `<Relationships><Relationship Id="v" Type="x/vmlDrawing" Target="../drawings/v.vml"/></Relationships>`,
+			"xl/drawings/v.vml": `<xml xmlns:v="v" xmlns:o="o" xmlns:x="x"><v:shape id="s"><v:imagedata o:relid="p"/><x:ClientData ObjectType="Pict">` +
+				extra + `<x:Anchor>1, 0, 2, 0, 3, 0, 5, 0</x:Anchor></x:ClientData></v:shape></xml>`,
+			"xl/drawings/_rels/v.vml.rels": `<Relationships><Relationship Id="p" Type="x/image" Target="../media/p.png"/></Relationships>`,
+			"xl/media/p.png":               pic.String(),
+		})
+		if strings.Contains(body, "<a:blip ") != shown {
+			t.Errorf("printed %v, want %v: %s", !shown, shown, body)
+		}
+	}
 }
 
 func TestPassword(t *testing.T) {

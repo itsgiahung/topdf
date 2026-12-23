@@ -38,7 +38,7 @@ The fairest test here: files that topdf had not been developed with, each with a
 
 - topdf is ahead with Word files and behind LibreOffice with slides. Of the sheets and old slides there are too few to say much.
 - These files showed two faults that are now repaired, and the numbers are from after that: padding of single cells in `.doc`, and cells merged with `hMerge` in `.docx`. Before, "place" was 10.2% for `.doc` and 68.3% for `.docx`. 12 of the 22 `.doc` files come from one publisher and had the first fault, so that row flatters topdf.
-- Still wrong in these files: right-to-left text in `.doc`, several line charts in `.xls`, handwriting (ink) in slides, some EMF drawings with far too thick lines, and Word files with another Word file packed inside, which are refused.
+- Still wrong in these files: right-to-left text in `.doc`, several line charts in `.xls`, handwriting (ink) in slides, some EMF drawings with far too thick lines. A Word file packed inside a Word file is refused when it has pictures or numbered lists of its own. Text does not wrap around SmartArt: the diagram stands before its paragraph. Pictures of files put into a sheet are drawn, but not a bitmap inside them, such as the icon of a PDF.
 
 ## Vietnamese exam papers, by eye
 

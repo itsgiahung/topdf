@@ -36,8 +36,8 @@ var (
 	chunkID  = regexp.MustCompile(`\w+:id\s*=\s*["']([^"']*)["']`)
 )
 
-// Expand gives the .docx with its web pages written out; the same file when it
-// has none.
+// Expand gives the .docx with its web pages written out and its wrapped
+// diagrams moved; the same file when it has neither.
 func Expand(docx []byte) ([]byte, error) {
 	f, err := ooxml.Open(docx)
 	if err != nil {
@@ -47,8 +47,12 @@ func Expand(docx []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	body, moved := ownDiagrams(body)
 	if !chunkTag.Match(body) {
-		return docx, nil
+		if !moved {
+			return docx, nil
+		}
+		return replace(docx, body)
 	}
 	rels, err := f.Rels(document)
 	if err != nil {
@@ -110,7 +114,9 @@ func convert(part []byte, room int) ([]byte, error) {
 		if part, kind = page(bytes.TrimLeft(part, "\xef\xbb\xbf \t\r\n"), 0); part == nil {
 			return nil, ErrKind
 		}
-	} else if has(start, "{\\rtf") || has(start, "PK\x03\x04") || has(start, "\xd0\xcf\x11\xe0") {
+	} else if has(start, "PK\x03\x04") {
+		return inside(part, room)
+	} else if has(start, "{\\rtf") || has(start, "\xd0\xcf\x11\xe0") {
 		return nil, ErrKind
 	}
 	r, err := charset.NewReader(bytes.NewReader(part), kind)
@@ -140,6 +146,35 @@ func convert(part []byte, room int) ([]byte, error) {
 
 func has(b []byte, prefix string) bool {
 	return len(b) >= len(prefix) && strings.EqualFold(string(b[:len(prefix)]), prefix)
+}
+
+// needsParts matches what points from the body of a document to its other parts.
+var needsParts = regexp.MustCompile(`\br:(?:id|embed|link)=|<w:(?:numPr|footnoteReference|endnoteReference|altChunk)\b`)
+
+// inside gives the paragraphs and tables of a .docx that is a part of another,
+// when they stand on their own. Its styles are those of the outer file.
+func inside(part []byte, room int) ([]byte, error) {
+	f, err := ooxml.Open(part)
+	if err != nil {
+		return nil, ErrKind
+	}
+	xml, err := f.Part(document)
+	if err != nil {
+		return nil, err
+	}
+	_, body, found := bytes.Cut(xml, []byte("<w:body>"))
+	end := bytes.LastIndex(body, []byte("</w:body>"))
+	if !found || end < 0 || needsParts.Match(body) {
+		return nil, ErrKind
+	}
+	body = body[:end]
+	if i := bytes.LastIndex(body, []byte("<w:sectPr")); i >= 0 && bytes.LastIndex(body, []byte("</w:p>")) < i {
+		body = body[:i] // the page setup is that of the outer file
+	}
+	if len(body) > room {
+		return nil, ooxml.ErrTooBig
+	}
+	return body, nil
 }
 
 // page finds the web page of an MHT file, with its type.
