@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,5 +138,27 @@ func TestWebPage(t *testing.T) {
 	full, err := Convert(t.Context(), page("Cộng hòa xã hội chủ nghĩa Việt Nam"))
 	if err != nil || len(full) < len(empty)+1000 { // the letters of the font
 		t.Errorf("%d bytes, empty %d: %v", len(full), len(empty), err)
+	}
+}
+
+// The files shown in the README.
+func TestSamples(t *testing.T) {
+	files, _ := filepath.Glob("docs/samples/*.*")
+	n := 0
+	for _, name := range files {
+		if filepath.Ext(name) == ".png" {
+			continue
+		}
+		n++
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pdf, err := Convert(t.Context(), data); err != nil || !bytes.HasPrefix(pdf, []byte("%PDF")) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if n != 3 {
+		t.Errorf("%d samples, want 3", n)
 	}
 }
