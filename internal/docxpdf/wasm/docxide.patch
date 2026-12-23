@@ -19,7 +19,7 @@
          if idx >= out.len() {
              out.resize(idx + 1, String::new());
          }
-@@ -278,7 +282,11 @@
+@@ -278,8 +282,13 @@
              ..Default::default()
          }],
          cat_axis: Some(ChartAxis {
@@ -29,9 +29,11 @@
 +            format: None,
 +            title: None,
              gridline_color: None,
++            turn: None,
              line_color: None,
          }),
-@@ -287,12 +295,17 @@
+         val_axis: None,
+@@ -287,12 +296,17 @@
          gap_width_pct,
          plot_border_color: None,
          accent_colors,
@@ -214,7 +216,7 @@
      // Lines with no `c:spPr` of their own draw black (the probes' 2-D and
      // 3-D charts, torture_test).
      const UNSTYLED: [u8; 3] = [0, 0, 0];
-@@ -179,16 +248,64 @@
+@@ -179,14 +248,73 @@
          chart_child(gl, "spPr").map_or(Some(UNSTYLED), |s| extract_line_color(s, theme))
      });
  
@@ -252,9 +254,20 @@
 +        }),
          gridline_color,
          line_color,
-     }
- }
- 
++        turn: label_turn(ax_node),
++    }
++}
++
++/// Office writes -60000000 for "not set"; only a quarter turn either way means
++/// anything.
++fn label_turn(ax_node: roxmltree::Node) -> Option<f32> {
++    let body = chart_child(ax_node, "txPr")?
++        .children()
++        .find(|n| n.has_tag_name((DML_NS, "bodyPr")))?;
++    let degrees = body.attribute("rot")?.parse::<f32>().ok()? / 60000.0;
++    (-90.0..=90.0).contains(&degrees).then_some(degrees)
++}
++
 +fn axis_format(ax_node: roxmltree::Node, source: Option<&String>) -> Option<String> {
 +    let format = chart_child(ax_node, "numFmt");
 +    let own = format.and_then(|n| n.attribute("formatCode")).map(str::to_string);
@@ -274,14 +287,12 @@
 +    if text.is_empty() {
 +        let cells = chart_child(title, "tx").and_then(str_points)?;
 +        text = chart_child(chart_child(cells, "pt")?, "v")?.text()?.to_string();
-+    }
+     }
 +    Some(text).filter(|t| !t.trim().is_empty())
-+}
-+
+ }
+ 
  /// `legendPos` (charts) and `pos` (chartEx) share the codes; only the default differs.
- pub(super) fn legend_position(code: Option<&str>, default: LegendPosition) -> LegendPosition {
-     match code {
-@@ -227,7 +344,11 @@
+@@ -227,9 +355,14 @@
          }
      } else if !cat_labels.is_empty() {
          *cat_axis = Some(ChartAxis {
@@ -292,8 +303,11 @@
 +            title: None,
              gridline_color: None,
              line_color: None,
++            turn: None,
          });
-@@ -246,28 +367,108 @@
+     }
+ }
+@@ -246,28 +379,108 @@
  
      let (type_node, chart_type, gap_width_pct) = detect_chart_type(plot_area)?;
  
@@ -407,7 +421,7 @@
          legend: chart_child(chart_node, "legend").map(|legend| ChartLegend {
              position: legend_position(chart_attr(legend, "legendPos"), LegendPosition::Right),
          }),
-@@ -278,13 +479,20 @@
+@@ -278,13 +491,20 @@
          val_format_code,
          title: chart_child(chart_node, "title")
              .filter(|_| chart_attr(chart_node, "autoTitleDeleted") != Some("1"))
@@ -434,7 +448,7 @@
          show_values: type_node
              .descendants()
              .filter(|n| n.has_tag_name((CHART_NS, "dLbls")))
-@@ -302,6 +510,112 @@
+@@ -302,6 +522,112 @@
      })
  }
  
@@ -547,7 +561,7 @@
  /// The spec's defaults: rotX 15, rotY 20, depthPercent 100, gapDepth 150.
  fn parse_view_3d(
      chart_node: roxmltree::Node,
-@@ -377,12 +691,16 @@
+@@ -377,12 +703,16 @@
          ("line3DChart", ChartType::Line),
          ("pieChart", ChartType::Pie),
          ("pie3DChart", ChartType::Pie),
@@ -566,7 +580,7 @@
      for &(element, ref chart_type) in simple_types {
          if let Some(n) = chart_child(plot_area, element) {
              return Some((n, chart_type.clone(), default_gap));
-@@ -404,7 +722,7 @@
+@@ -404,7 +734,7 @@
          .filter_map(|i| theme.colors.get(&format!("accent{i}")).copied())
          .collect();
      let part = part_path(rels.get(r_id)?);
@@ -1900,7 +1914,7 @@
      Scatter,
      Bubble,
      Doughnut {
-@@ -72,7 +83,15 @@
+@@ -72,9 +83,20 @@
  
  #[derive(Clone)]
  pub struct ChartAxis {
@@ -1915,8 +1929,13 @@
 +    pub title: Option<(String, f32, [u8; 3])>,
      pub gridline_color: Option<[u8; 3]>,
      pub line_color: Option<[u8; 3]>,
++    /// `c:txPr`'s `a:bodyPr rot`: how far the labels turn, clockwise, in
++    /// degrees. None leaves it to the room they have.
++    pub turn: Option<f32>,
  }
-@@ -94,6 +113,8 @@
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -94,6 +116,8 @@
      pub series: Vec<ChartSeries>,
      pub cat_axis: Option<ChartAxis>,
      pub val_axis: Option<ChartAxis>,
@@ -1925,7 +1944,7 @@
      pub legend: Option<ChartLegend>,
      pub gap_width_pct: f32,
      pub plot_border_color: Option<[u8; 3]>,
-@@ -101,6 +122,12 @@
+@@ -101,6 +125,12 @@
      pub val_format_code: Option<String>,
      /// `c:title`'s text, when it has one of its own.
      pub title: Option<String>,
@@ -1938,7 +1957,7 @@
      /// `c:dLbls/c:showVal`: each bar carries its value.
      pub show_values: bool,
      /// `c:dTable`: a table of the values under the plot, in place of the
-@@ -117,6 +144,55 @@
+@@ -117,6 +147,55 @@
      pub ex_text: Option<ChartExText>,
  }
  
@@ -2063,8 +2082,39 @@
  #[derive(Clone, Copy, Debug, Default, PartialEq)]
 --- a/src/pdf/chart_legend.rs
 +++ b/src/pdf/chart_legend.rs
-@@ -39,18 +39,21 @@
+@@ -22,7 +22,7 @@
+ #[derive(Clone, Copy)]
+ pub(super) enum LegendPlacement {
+     Right { x: f32, center_y: f32 },
+-    Bottom { center_x: f32, y: f32 },
++    Bottom { center_x: f32, y: f32, max_w: f32 },
+ }
  
+ impl LegendPlacement {
+@@ -33,24 +33,43 @@
+         LegendPlacement::Bottom {
+             center_x: x + w / 2.0 + 2.0,
+             y: y - h + 10.9,
++            max_w: w,
+         }
+     }
+ }
+ 
++/// Where each row of a bottom legend starts: entries of these widths, as many
++/// to a row as fit in `max_w`, at least one.
++pub(super) fn legend_rows(widths: &[f32], max_w: f32) -> Vec<usize> {
++    let mut starts = vec![0];
++    let mut used = 0.0;
++    for (i, w) in widths.iter().enumerate() {
++        if used > 0.0 && used + w > max_w {
++            starts.push(i);
++            used = 0.0;
++        }
++        used += w;
++    }
++    starts
++}
++
  pub(super) fn render_chart_legend(
      content: &mut Content,
 +    ink: [u8; 3],
@@ -2086,7 +2136,7 @@
      let spacing = 2.5;
  
      // An entry runs from its key to its name's end, then a gap before the next.
-@@ -67,7 +70,7 @@
+@@ -67,7 +86,7 @@
                  let ly = ly_start - i as f32 * line_h;
                  render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
                  let text_x = lx + swatch_size + spacing + line_extension(&item.swatch);
@@ -2095,15 +2145,65 @@
                  show_text(
                      content,
                      label_font_key,
-@@ -90,7 +93,7 @@
-                 render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
-                 let ext = line_extension(&item.swatch);
-                 let text_x = lx + swatch_size + spacing + ext;
+@@ -79,28 +98,36 @@
+                 );
+             }
+         }
+-        LegendPlacement::Bottom { center_x, y: ly } => {
+-            // Centred without the gap after the last entry.
+-            let last_gap = items
+-                .last()
+-                .map_or(0.0, |i| entry_gap(line_extension(&i.swatch)));
+-            let total_w: f32 = items.iter().map(&item_width).sum::<f32>() - last_gap;
+-            let mut lx = center_x - total_w / 2.0;
+-            for item in items {
+-                render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
+-                let ext = line_extension(&item.swatch);
+-                let text_x = lx + swatch_size + spacing + ext;
 -                content.set_fill_gray(0.0);
-+                fill_rgb(content, ink);
-                 show_text(
-                     content,
-                     label_font_key,
+-                show_text(
+-                    content,
+-                    label_font_key,
+-                    legend_fs,
+-                    text_x,
+-                    ly + 1.0,
+-                    item.label,
+-                    label_font,
+-                );
+-                lx += item_width(item);
++        LegendPlacement::Bottom {
++            center_x,
++            y: bottom,
++            max_w,
++        } => {
++            let widths: Vec<f32> = items.iter().map(&item_width).collect();
++            let starts = legend_rows(&widths, max_w);
++            for (row, &from) in starts.iter().enumerate() {
++                let to = starts.get(row + 1).copied().unwrap_or(items.len());
++                let ly = bottom + (starts.len() - 1 - row) as f32 * line_h;
++                // Centred without the gap after the last entry.
++                let last_gap = entry_gap(line_extension(&items[to - 1].swatch));
++                let total_w: f32 = widths[from..to].iter().sum::<f32>() - last_gap;
++                let mut lx = center_x - total_w / 2.0;
++                for (item, w) in items[from..to].iter().zip(&widths[from..to]) {
++                    render_swatch(content, &item.swatch, item.color, lx, ly, swatch_size);
++                    let ext = line_extension(&item.swatch);
++                    let text_x = lx + swatch_size + spacing + ext;
++                    fill_rgb(content, ink);
++                    show_text(
++                        content,
++                        label_font_key,
++                        legend_fs,
++                        text_x,
++                        ly + 1.0,
++                        item.label,
++                        label_font,
++                    );
++                    lx += w;
++                }
+             }
+         }
+     }
 --- a/src/pdf/charts_3d.rs
 +++ b/src/pdf/charts_3d.rs
 @@ -21,7 +21,7 @@
@@ -2452,7 +2552,12 @@
                  &text,
 --- a/src/pdf/charts.rs
 +++ b/src/pdf/charts.rs
-@@ -13,7 +13,7 @@
+@@ -9,11 +9,11 @@
+ };
+ 
+ use super::chart_legend::{
+-    LegendItem, LegendPlacement, SwatchStyle, render_chart_legend, render_swatch,
++    LegendItem, LegendPlacement, SwatchStyle, legend_rows, render_chart_legend, render_swatch,
  };
  use super::charts_3d::{Space, depth_rows, draw_bar_3d, draw_ribbons, on_page};
  use super::charts_ex;
@@ -2851,7 +2956,7 @@
      let label_font = seen_fonts.get(default_font_name);
      let has_font = label_font.is_some();
      let label_font_key = label_font
-@@ -759,13 +818,16 @@
+@@ -759,13 +818,19 @@
      }
  
      if has_font && let Some(title) = &c.title {
@@ -2863,16 +2968,19 @@
 -        let tw = text_width(title, TITLE_PT, font);
 -        let (tx, ty) = (x + (w - tw) / 2.0, y - TITLE_BASELINE);
 -        show_text(content, key, TITLE_PT, tx, ty, title, font);
-+        let tw = text_width(title, c.title_look.size, font);
-+        let (tx, ty) = (x + (w - tw) / 2.0, y - TITLE_BASELINE * c.title_look.size);
++        let size = c.title_look.size;
 +        content.save_state();
 +        fill_rgb(content, c.title_look.color);
-+        show_text(content, key, c.title_look.size, tx, ty, title, font);
++        for (i, line) in wrap_label(title, w, size, font).iter().enumerate() {
++            let tx = x + (w - text_width(line, size, font)) / 2.0;
++            let ty = y - (TITLE_BASELINE + i as f32 * 1.2) * size;
++            show_text(content, key, size, tx, ty, line, font);
++        }
 +        content.restore_state();
      }
  
      match c.chart_type {
-@@ -816,19 +878,33 @@
+@@ -816,19 +881,33 @@
              .map(|ci| {
                  c.series
                      .iter()
@@ -2889,7 +2997,7 @@
 -            .copied()
 -            .fold(0.0f32, f32::max)
 +        0.0
-     };
++    };
 +    let alone = |s: &&crate::model::ChartSeries| !s.apart && (!is_stacked || s.over);
 +    let values = || c.series.iter().filter(alone).flat_map(|s| s.values.iter()).copied();
 +    let max_val = values().fold(max_val, f32::max);
@@ -2905,7 +3013,7 @@
 +            .fold(0.0f32, f32::min)
 +    } else {
 +        0.0
-+    };
+     };
 +    let min_val = values().fold(min_val, f32::min);
  
 -    let (tick_step, axis_max) = if is_percent_stacked {
@@ -2913,7 +3021,7 @@
          (10.0, 100.0)
      } else if matches!(c.chart_type, ChartType::Scatter) {
          compute_axis_range(max_val, 10, 0.98)
-@@ -839,11 +915,23 @@
+@@ -839,11 +918,23 @@
      } else {
          compute_axis_range(max_val, 5, 0.9)
      };
@@ -2939,7 +3047,7 @@
          let x_max = c
              .series
              .iter()
-@@ -851,26 +939,65 @@
+@@ -851,26 +942,65 @@
              .flat_map(|xv| xv.iter())
              .copied()
              .fold(0.0f32, f32::max);
@@ -3014,7 +3122,7 @@
      );
      // Word's data table runs under the plot: a row of categories, then one
      // per series headed by its legend key and name in a column left of it.
-@@ -879,11 +1006,11 @@
+@@ -879,11 +1009,11 @@
      } else {
          0
      };
@@ -3031,7 +3139,7 @@
      let table_header_w = if table_rows > 0 {
          max_series_label_w + 13.5
      } else {
-@@ -892,7 +1019,7 @@
+@@ -892,7 +1022,7 @@
      // The axis down the left takes its widest label plus 15pt: values on a
      // column chart, categories on a bar chart (h2d_bar/h2d_bar_long probes).
      let cat_label_w = || {
@@ -3040,7 +3148,7 @@
              ax.labels
                  .iter()
                  .map(|l| text_width(l, font_size, label_font))
-@@ -911,17 +1038,17 @@
+@@ -911,17 +1041,17 @@
          table_header_w + 17.0
      } else {
          0.0
@@ -3061,7 +3169,7 @@
              font_size,
              label_font,
          ) / 2.0
-@@ -929,7 +1056,7 @@
+@@ -929,7 +1059,7 @@
          0.0
      };
      let margin_right = if legend_on_right {
@@ -3070,12 +3178,70 @@
      } else if is_point_chart {
          (w * 0.06).max(20.0)
      } else if horizontal {
-@@ -966,10 +1093,10 @@
+@@ -938,7 +1068,13 @@
+     } else {
+         CHART_PAD_RIGHT
+     };
+-    let margin_top = CHART_PAD_TOP + title_band(c);
++    let title_lines = c.title.as_ref().map_or(1, |t| {
++        let font = seen_fonts.get(&title_font_key(c)).or(label_font);
++        wrap_label(t, w, c.title_look.size, font).len()
++    });
++    let margin_top = CHART_PAD_TOP
++        + title_band(c)
++        + title_lines.saturating_sub(1) as f32 * 1.2 * c.title_look.size;
+ 
+     // Estimate plot_w for label wrapping and thinning calculations
+     let plot_w_est = w - margin_left - margin_right;
+@@ -960,16 +1096,52 @@
+         1
+     };
+ 
+-    let cat_label_h = line_h * max_wrap_lines as f32 + 4.0;
++    // Labels turn as the file says, or by 45 degrees when they would not fit
++    // lying flat, as Office turns them.
++    let turn = match &c.cat_axis {
++        Some(a) if !horizontal && !is_scatter_like && table_rows == 0 && a.labelled => {
++            let slot_w = plot_w_est / num_categories.max(1) as f32;
++            let crowded = a
++                .labels
++                .iter()
++                .flat_map(|l| wrap_label(l, slot_w, font_size, label_font))
++                // Word leaves short names, such as two letters, flat and drops some.
++                .any(|line| {
++                    let long = text_width(&line, font_size, label_font);
++                    long > slot_w * 1.5 && long > font_size * 3.0
++                });
++            a.turn.unwrap_or(if crowded { -45.0 } else { 0.0 })
++        }
++        _ => 0.0,
++    };
++    // Counted up from the right, as the page counts angles.
++    let angle = -turn.to_radians();
++
++    let cat_label_h = if turn == 0.0 {
++        line_h * max_wrap_lines as f32 + 4.0
++    } else {
++        let longest = c.cat_axis.as_ref().map_or(0.0, |a| {
++            (a.labels.iter())
++                .map(|l| text_width(l, font_size, label_font))
++                .fold(0.0f32, f32::max)
++        });
++        (longest * angle.sin().abs() + font_size * angle.cos() + 4.0).min(h * 0.4)
++    };
+     let margin_bottom = if table_rows > 0 {
+         // Word, f_2d probe: the table ends 29.05pt above the chart's bottom.
          let legend_band = if legend_on_bottom { 28.6 } else { 8.0 };
          legend_band + table_rows as f32 * table_row_h(font_size)
      } else if legend_on_bottom {
 -        cat_label_h + 8.0 + LEGEND_BAND
-+        cat_label_h + 8.0 + LEGEND_BAND + (c.sizes.legend - 10.0) * 1.2
++        // Room for the rows past the first of a legend wider than the chart.
++        let size = c.sizes.legend;
++        let widths: Vec<f32> = (c.series.iter())
++            .map(|s| text_width(&s.label, size, label_font) + size * 0.8 + 11.7)
++            .collect();
++        let more = legend_rows(&widths, w).len() - 1;
++        cat_label_h + 8.0 + LEGEND_BAND + (size - 10.0) * 1.2 + more as f32 * size * 1.4
      } else {
          cat_label_h + 8.0
 -    };
@@ -3083,7 +3249,7 @@
  
      let series_names_w = depth
          .is_some_and(|d| d.series_axis && depth_rows(c) > 1)
-@@ -981,7 +1108,7 @@
+@@ -981,7 +1153,7 @@
      let margin_right = if perspective && !legend_on_right {
          CHART_PAD_RIGHT + series_names_w.map_or(0.0, |w| w + 1.2)
      } else {
@@ -3092,7 +3258,7 @@
      };
      let plot_2d = PlotRect {
          x: x + margin_left,
-@@ -1015,15 +1142,13 @@
+@@ -1015,15 +1187,13 @@
      // Gridlines and value-axis tick marks
      if let Some(ref val_axis) = c.val_axis {
          content.set_line_width(0.5);
@@ -3113,7 +3279,7 @@
              // In 3-D along the left wall (a lying bar's floor) to the back,
              // then across the back.
              let (a, b) = if !horizontal {
-@@ -1045,9 +1170,11 @@
+@@ -1045,9 +1215,11 @@
              }
          }
  
@@ -3128,7 +3294,7 @@
              if !horizontal {
                  let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
                  content.move_to(ax - tick_len, ay);
-@@ -1062,19 +1189,13 @@
+@@ -1062,19 +1234,13 @@
      }
  
      // X-axis tick marks for category/scatter axes
@@ -3152,7 +3318,7 @@
                  let gx = plot_x + frac * plot_w;
                  content.move_to(gx, plot_y - tick_len);
                  content.line_to(gx, plot_y);
-@@ -1095,9 +1216,8 @@
+@@ -1095,9 +1261,8 @@
      if is_scatter_like && let Some(color) = c.cat_axis.as_ref().and_then(|a| a.gridline_color) {
          content.set_line_width(0.5);
          stroke_rgb(content, color);
@@ -3164,7 +3330,7 @@
              let gx = plot_x + frac * plot_w;
              content.move_to(gx, plot_y);
              content.line_to(gx, plot_y + plot_h);
-@@ -1110,11 +1230,38 @@
+@@ -1110,11 +1275,38 @@
          content,
          plot,
          num_categories,
@@ -3205,7 +3371,7 @@
  
      // Plot area border
      content.set_line_width(0.75);
-@@ -1123,16 +1270,15 @@
+@@ -1123,16 +1315,15 @@
          content.rect(plot_x, plot_y, plot_w, plot_h);
          content.stroke();
      } else {
@@ -3227,7 +3393,7 @@
              let edge = [
                  (plot_x, plot_y, 0.0),
                  (far.0, far.1, 0.0),
-@@ -1145,19 +1291,17 @@
+@@ -1145,19 +1336,17 @@
  
      // Axis labels
      if has_font {
@@ -3251,7 +3417,7 @@
  
              let (lx, ly) = if !horizontal {
                  let (ax, ay) = at(plot_x, plot_y + frac * plot_h, 0.0);
-@@ -1176,14 +1320,39 @@
+@@ -1176,14 +1365,39 @@
              );
          }
  
@@ -3297,7 +3463,7 @@
                  let lx = plot_x + frac * plot_w - tw / 2.0;
                  let ly = plot_y - font_size - 8.0;
                  show_text(
-@@ -1200,6 +1369,7 @@
+@@ -1200,6 +1414,7 @@
  
          for value_label in &value_labels {
              let label = data_label(value_label.value, val_fmt);
@@ -3305,15 +3471,73 @@
              let tw = text_width(&label, font_size, label_font);
              let (x, y) = value_label.at;
              let (lx, ly) = match value_label.place {
-@@ -1267,6 +1437,7 @@
+@@ -1267,8 +1482,33 @@
          if !is_scatter_like
              && table_rows == 0
              && let Some(ref cat_axis) = c.cat_axis
 +            && cat_axis.labelled
          {
-             let label_skip = if !horizontal {
+-            let label_skip = if !horizontal {
++            let turned_size = if turn != 0.0 {
++                let (sin, cos) = (angle.sin().abs(), angle.cos());
++                let group_w = plot_w / num_categories.max(1) as f32;
++                let fit = (cat_axis.labels.iter().enumerate())
++                    .map(|(i, l)| {
++                        let long = text_width(l, font_size, label_font);
++                        // Reading upwards runs to the left, else to the right.
++                        let room = if angle > 0.0 {
++                            plot_x - x + (i as f32 + 0.5) * group_w
++                        } else {
++                            x + w - plot_x - (i as f32 + 0.5) * group_w
++                        };
++                        (room / (long * cos)).min(h * 0.4 / (long * sin))
++                    })
++                    .fold(1.0f32, f32::min);
++                (font_size * fit).max(font_size.min(7.0))
++            } else {
++                font_size
++            };
++
++            let label_skip = if turn != 0.0 {
++                // Turned labels only need their line's height side by side.
++                let slot_w = plot_w / num_categories.max(1) as f32;
++                (turned_size / (slot_w * angle.sin().abs())).ceil().max(1.0) as usize
++            } else if !horizontal {
                  let slot_w = plot_w / num_categories.max(1) as f32;
-@@ -1383,12 +1554,14 @@
+                 // Measure the widest wrapped line to decide thinning.
+                 // Labels that wrap at spaces are allowed to slightly exceed the slot.
+@@ -1294,7 +1534,29 @@
+                 if ci % label_skip != 0 {
+                     continue;
+                 }
+-                if !horizontal {
++                if turn != 0.0 {
++                    let group_w = plot_w / num_categories as f32;
++                    let (cx, edge_y) = at(plot_x + (ci as f32 + 0.5) * group_w, plot_y, 0.0);
++                    let (sin, cos) = angle.sin_cos();
++                    // Reading upwards a label ends at its tick, else it starts
++                    // there; the baseline sits a third of the size beside it.
++                    let back = if sin > 0.0 {
++                        text_width(label, turned_size, label_font)
++                    } else {
++                        0.0
++                    };
++                    let tx = cx - back * cos + sin * turned_size * 0.35;
++                    let ty = edge_y - 6.0 - back * sin - cos * turned_size * 0.35;
++                    let matrix = [cos, sin, -sin, cos, tx, ty];
++                    show_text_matrix(
++                        content,
++                        label_font_key,
++                        turned_size,
++                        matrix,
++                        label,
++                        label_font,
++                    );
++                } else if !horizontal {
+                     let group_w = plot_w / num_categories as f32;
+                     let slot_w = group_w * label_skip as f32;
+                     let (cx_center, edge_y) = at(plot_x + (ci as f32 + 0.5) * group_w, plot_y, 0.0);
+@@ -1383,12 +1645,14 @@
              };
              render_chart_legend(
                  content,
