@@ -24,7 +24,7 @@ func TestHostileXML(t *testing.T) {
 		} else if !errors.Is(err, ErrTooBig) && !errors.Is(err, ErrBroken) {
 			t.Errorf("%s: %v", name, err)
 		}
-		if d := time.Since(start); d > 5*time.Second {
+		if d := time.Since(start); d > 20*time.Second { // 3 on a desktop, 6 on GitHub
 			t.Errorf("%s took %v", name, d)
 		}
 	}
