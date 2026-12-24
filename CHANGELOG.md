@@ -1,5 +1,11 @@
 # Changes
 
+## Not released
+
+- `topdf -d FOLDER FILE...` converts many files at once.
+- `topdf serve` converts over HTTP, with a small upload page.
+- Documentation: a guide, a Vietnamese README, examples for a server and for old Vietnamese text, and demo pictures made by `docs/demo/make.py`.
+
 ## v0.1.4 - 2026-12-23
 
 - Custom shapes keep their arcs: rounded corners, circles and wedges are drawn again.

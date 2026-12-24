@@ -146,7 +146,7 @@ func TestSamples(t *testing.T) {
 	files, _ := filepath.Glob("docs/samples/*.*")
 	n := 0
 	for _, name := range files {
-		if ext := filepath.Ext(name); ext == ".png" || ext == ".py" {
+		if ext := filepath.Ext(name); ext == ".png" || ext == ".gif" || ext == ".py" {
 			continue
 		}
 		n++

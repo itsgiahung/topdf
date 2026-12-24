@@ -2,6 +2,8 @@
 //
 //	topdf letter.doc letter.pdf
 //	topdf - - < letter.doc > letter.pdf
+//	topdf -d out *.docx *.xlsx
+//	topdf serve [127.0.0.1:8080]
 //	topdf --version
 package main
 
@@ -11,12 +13,16 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 
 	"github.com/itsgiahung/topdf"
 )
 
-const usage = `usage: topdf FILE OUT.pdf   (- is standard input or output)
+const usage = `usage: topdf FILE OUT.pdf          (- is standard input or output)
+       topdf -d FOLDER FILE...     many files into FOLDER
+       topdf serve [ADDRESS]       convert over HTTP, default ` + defaultAddr + `
 
 Reads .docx .doc .rtf .odt .xlsx .xls .ods .pptx .ppt .odp, told by their content.
   -h, --help      show this
@@ -33,7 +39,18 @@ func main() {
 			return
 		}
 	}
-	if len(os.Args) != 3 {
+	var task func() error
+	switch args := os.Args[1:]; {
+	case len(args) >= 3 && args[0] == "-d":
+		task = func() error { return runAll(args[1], args[2:]) }
+	// An address has a colon, so a file called serve can still be converted.
+	case len(args) == 1 && args[0] == "serve":
+		task = func() error { return serve(context.Background(), defaultAddr) }
+	case len(args) == 2 && args[0] == "serve" && strings.Contains(args[1], ":"):
+		task = func() error { return serve(context.Background(), args[1]) }
+	case len(args) == 2 && args[0] != "-d":
+		task = func() error { return run(args[0], args[1]) }
+	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -42,7 +59,7 @@ func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
-	if err := run(os.Args[1], os.Args[2]); err != nil {
+	if err := task(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -54,6 +71,32 @@ func version() string {
 		return info.Main.Version
 	}
 	return "unknown"
+}
+
+// runAll converts every file into the folder and goes on after one that fails.
+func runAll(folder string, files []string) error {
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		return err
+	}
+	used := map[string]bool{}
+	failed := 0
+	for _, file := range files {
+		base := filepath.Base(file)
+		name := strings.TrimSuffix(base, filepath.Ext(base)) + ".pdf"
+		// a.doc and a.docx must not end up in one file.
+		for i := 2; used[strings.ToLower(name)]; i++ {
+			name = fmt.Sprintf("%s-%d.pdf", strings.TrimSuffix(base, filepath.Ext(base)), i)
+		}
+		used[strings.ToLower(name)] = true
+		if err := run(file, filepath.Join(folder, name)); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", file, err)
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("topdf: %d of %d files were not converted", failed, len(files))
+	}
+	return nil
 }
 
 func run(from, to string) error {

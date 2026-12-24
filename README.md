@@ -4,11 +4,29 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/itsgiahung/topdf.svg)](https://pkg.go.dev/github.com/itsgiahung/topdf)
 [![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
-**Word, Excel, PowerPoint and OpenDocument to PDF, without Office or LibreOffice.** One program or one Go package, no cgo, for Linux, Windows, macOS and Android.
+**Drop in a Word, Excel or PowerPoint file. Get a PDF. No Office, no LibreOffice, no setup.**
 
-- **10 formats**, the old `.doc` `.xls` `.ppt` too.
-- **Nothing to install** beside it: no office suite, no server, no container.
+One small program or one Go package, no cgo, for Linux, Windows, macOS and Android. Even a `.doc` from 1997 typed in an old Vietnamese font comes out readable.
+
+**English** · [Tiếng Việt](README.vi.md) · [Guide](docs/guide.md) · [Download](https://github.com/itsgiahung/topdf/releases/latest)
+
+![topdf converting a .doc, a sheet and a slide in a terminal](docs/samples/demo.gif)
+
+## Why topdf
+
+- **One file to install.** The layout engine and stand-in fonts are inside. No office suite, no server, no container.
+- **10 formats**, the old binary `.doc` `.xls` `.ppt` and OpenDocument too.
+- **Three ways to use it:** a command, many files at once, or a web service with one line.
+- **Made for files from strangers:** nothing outside the file is opened, macros never run, time and memory are bounded.
 - **Measured, not claimed:** [the numbers and how to repeat them](docs/measurements.md), the weak spots included.
+
+```bash
+topdf letter.doc letter.pdf      # one file
+topdf -d pdf *.docx *.xlsx       # many at once
+topdf serve                      # open http://127.0.0.1:8080 and upload
+```
+
+`-d` and `serve` come with version 0.2.0.
 
 ![A Vietnamese notice from a .doc file, a payroll sheet and a slide with a chart, as topdf draws them](docs/samples/pages.png)
 
@@ -22,7 +40,15 @@
 | **Safe with strangers' files** | nothing outside the file is opened, macros never run, time and memory are bounded |
 | **Vietnamese** | old `.VnTime` and `VNI-Times` text is turned to Unicode |
 
+## Old Vietnamese fonts
+
+Many Vietnamese documents from before Unicode are typed in `.VnTime` or `VNI-Times`. Without those fonts they open as nonsense; topdf turns the text into Unicode.
+
+![The same .doc without the old fonts: LibreOffice shows nonsense, topdf shows Vietnamese](docs/samples/old-fonts.png)
+
 ## Install
+
+Download one file for Linux, Windows or macOS from [Releases](https://github.com/itsgiahung/topdf/releases/latest), or:
 
 ```bash
 go install github.com/itsgiahung/topdf/cmd/topdf@latest   # needs only Go 1.27, no Rust
@@ -47,6 +73,8 @@ case err != nil:                           // damaged, too big, or ctx ended
 ```
 
 Your program grows by about 19 MB: 9 MB of fonts, 3 MB of code and 2 MB of the Word engine, the rest is what runs the engine.
+
+The [guide](docs/guide.md) has downloads, the command line, servers, fonts and errors.
 
 ## How good is it?
 
