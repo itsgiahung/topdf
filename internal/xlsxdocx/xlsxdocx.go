@@ -30,8 +30,9 @@ const (
 )
 
 // ToDocx converts a workbook: a big one into several documents, whose pages
-// follow one another. A damaged file gives ooxml.ErrBroken.
-func ToDocx(file []byte) (docx [][]byte, err error) {
+// follow one another. paper is Excel's number of the size for sheets that name
+// none: 9 is A4, 1 is Letter. A damaged file gives ooxml.ErrBroken.
+func ToDocx(file []byte, paper int64) (docx [][]byte, err error) {
 	defer func() {
 		if recover() != nil {
 			docx, err = nil, ooxml.ErrBroken
@@ -44,7 +45,7 @@ func ToDocx(file []byte) (docx [][]byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &book{f: f, fonts: &measurer{room: 50_000_000}, work: 20_000_000}
+	b := &book{f: f, paper: paper, fonts: &measurer{room: 50_000_000}, work: 20_000_000}
 	if err := b.open(); err != nil {
 		return nil, err
 	}
@@ -65,6 +66,7 @@ type book struct {
 	work   int // cells that conditional formats may still look at
 	layer  int // of the last thing drawn over a page
 	d1904  bool
+	paper  int64 // for sheets that name none
 }
 
 func (b *book) open() error {

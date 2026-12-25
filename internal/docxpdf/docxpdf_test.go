@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -299,6 +300,17 @@ func drawn(t *testing.T, body string) string {
 
 func drawnDocx(t *testing.T, d *ooxml.Docx, body string) string {
 	t.Helper()
+	return streams(t, d, body, "BT\n", "beginbf")
+}
+
+func drawnDocxAll(t *testing.T, d *ooxml.Docx, body string) string {
+	t.Helper()
+	return streams(t, d, body, " m\n")
+}
+
+// streams gives the parts of the PDF that hold one of the marks.
+func streams(t *testing.T, d *ooxml.Docx, body string, marks ...string) string {
+	t.Helper()
 	d.Body.WriteString(body)
 	data, err := d.Bytes(nil)
 	if err == nil {
@@ -313,7 +325,7 @@ func drawnDocx(t *testing.T, d *ooxml.Docx, body string) string {
 		if z, err := zlib.NewReader(bytes.NewReader(part)); err == nil {
 			text, _ = io.ReadAll(z)
 		}
-		if bytes.Contains(text, []byte("BT\n")) || bytes.Contains(text, []byte("beginbf")) {
+		if slices.ContainsFunc(marks, func(m string) bool { return bytes.Contains(text, []byte(m)) }) {
 			out.Write(text)
 		}
 	}
@@ -481,5 +493,36 @@ func TestHiddenDrawing(t *testing.T) {
 	}
 	if plain := drawn(t, `<w:p><w:r><w:t>chữ</w:t></w:r></w:p>`); page(`<w:rPr><w:vanish/></w:rPr>`) != plain || page("") == plain {
 		t.Error("a hidden drawing shows, or one that is not hidden does not")
+	}
+}
+
+// A page break between paragraphs, which some programs write, is one all the
+// same, as in Word.
+func TestBreakBetweenParagraphs(t *testing.T) {
+	var d ooxml.Docx
+	d.Body.WriteString(`<w:p><w:r><w:t>one</w:t></w:r></w:p><w:br w:type="page"/><w:p><w:r><w:t>two</w:t></w:r></w:p>`)
+	data, err := d.Bytes(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := Convert(context.Background(), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countPages(pdf); n != 2 {
+		t.Errorf("%d pages, not 2", n)
+	}
+}
+
+// Clip art counts upwards from the foot: a negative height of the window.
+func TestPictureUpsideDown(t *testing.T) {
+	var d ooxml.Docx
+	data := wmf(wmfRecord(0x20B, 1000, 0), wmfRecord(0x20C, 0xFC18, 1000), wmfRecord(0x2FC, 0, 0x00FF, 0, 0), wmfRecord(0x12D, 0),
+		wmfRecord(0x324, 3, 0, 0, 500, 0, 0, 500))
+	id := d.Picture("", data)
+	got := drawnDocxAll(t, &d, `<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="1270000"/><wp:docPr id="1" name=""/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name=""/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="`+
+		id+`"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`)
+	if !strings.Contains(got, "0 0.015748031 m\n0.492126 0.015748031 l\n0 0.507874 l") {
+		t.Errorf("the triangle does not stand in the lower left corner:\n%s", got)
 	}
 }

@@ -82,6 +82,9 @@ Share of files with as many pages as the reference:
 
 | Files | topdf | LibreOffice | office2pdf |
 | --- | --- | --- | --- |
+| 180 `.docx`, against Microsoft Word | **99%** | 97% | not measured |
+| 99 `.pptx`, against PowerPoint | 100% | 100% | not measured |
+| 125 `.xlsx`, against Excel | **92%** | 90% | not measured |
 | 70 `.docx` from the web, against Word's own PDF | **87%** | 76% | 67% |
 | 22 `.doc` from the web, against Word's own PDF | **91%** | 64% | does not read them |
 | 62 `.pptx` from the web, against PowerPoint's own PDF | 98% | 98% | 98% |
@@ -94,7 +97,7 @@ On [office2pdf](https://github.com/developer0hye/office2pdf)'s own 429 test file
 | 139 `.xlsx` | **89%** | 81% |
 | 105 `.pptx` | 100% | 100% |
 
-With slides LibreOffice puts words and pictures closer to PowerPoint than topdf does. Sheets and right-to-left text are weaker than Word files. [All measurements](docs/measurements.md), with what still comes out wrong and how to repeat them.
+The first three rows are files that topdf was tuned on. With slides from the web LibreOffice puts words and pictures closer to PowerPoint than topdf does. Sheets and right-to-left text are weaker than Word files. [All measurements](docs/measurements.md), with what still comes out wrong and how to repeat them.
 
 ## Limits and details
 

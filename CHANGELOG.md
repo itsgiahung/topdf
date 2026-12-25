@@ -1,9 +1,17 @@
 # Changes
 
-## Not released
+## v0.2.0 - 2026-12-25
 
 - `topdf -d FOLDER FILE...` converts many files at once.
 - `topdf serve` converts over HTTP, with a small upload page.
+- `topdf -paper letter`, or `Options{Paper: Letter}` in Go, prints sheets that name no paper size on Letter. The default stays A4.
+- Compared page by page with PDFs from Microsoft Office 16, and changed to match it:
+  - Sheets: row heights; blank pages before the last page that holds something are printed, as Excel does; charts and shapes are cut at the edge of the page instead of running into the margin; bars of a chart keep the gap the file asks for.
+  - Charts: axis steps, grey grid lines, the default title and series names, and scatter charts whose axes are stored the other way round.
+  - Slides: shapes filled with the slide's own background, white headings of tables, text boxes that take their look from the presentation, and pictures of embedded objects from PowerPoint 2007.
+  - Word: cell colours from table styles, page breaks between paragraphs, sizes written as "20pt", clip art drawn upside down, and a plain sans-serif font for files that name none.
+- Workbooks locked only with Excel's built-in password open like any other.
+- Parts written in UTF-16 or another declared encoding are read.
 - Documentation: a guide, a Vietnamese README, examples for a server and for old Vietnamese text, and demo pictures made by `docs/demo/make.py`.
 
 ## v0.1.4 - 2026-12-23

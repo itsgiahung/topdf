@@ -20,9 +20,14 @@ import (
 	"github.com/itsgiahung/topdf"
 )
 
+// options are the same for every file of a run.
+var options topdf.Options
+
 const usage = `usage: topdf FILE OUT.pdf          (- is standard input or output)
        topdf -d FOLDER FILE...     many files into FOLDER
        topdf serve [ADDRESS]       convert over HTTP, default ` + defaultAddr + `
+
+Before these: -paper letter    for sheets that name no paper size (default a4)
 
 Reads .docx .doc .rtf .odt .xlsx .xls .ods .pptx .ppt .odp, told by their content.
   -h, --help      show this
@@ -39,8 +44,20 @@ func main() {
 			return
 		}
 	}
+	args := os.Args[1:]
+	if len(args) > 1 && args[0] == "-paper" {
+		switch strings.ToLower(args[1]) {
+		case "a4":
+		case "letter":
+			options.Paper = topdf.Letter
+		default:
+			fmt.Fprintln(os.Stderr, "topdf: -paper is a4 or letter")
+			os.Exit(2)
+		}
+		args = args[2:]
+	}
 	var task func() error
-	switch args := os.Args[1:]; {
+	switch {
 	case len(args) >= 3 && args[0] == "-d":
 		task = func() error { return runAll(args[1], args[2:]) }
 	// An address has a colon, so a file called serve can still be converted.
@@ -112,7 +129,7 @@ func run(from, to string) error {
 	if err != nil {
 		return err
 	}
-	pdf, err := topdf.Convert(ctx, file)
+	pdf, err := options.Convert(ctx, file)
 	if err != nil {
 		return err
 	}

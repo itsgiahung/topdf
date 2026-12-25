@@ -32,7 +32,7 @@ func TestFeatureFiles(t *testing.T) {
 			}
 			// The words are looked up in the documents the PDF is drawn from,
 			// without the tags that split them.
-			docx, err := toDocx(context.Background(), file)
+			docx, err := toDocx(context.Background(), file, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}

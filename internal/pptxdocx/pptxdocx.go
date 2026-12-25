@@ -253,7 +253,8 @@ func (d *deck) shape(c *drawml.Context, k *ooxml.Node, layout, master *part, own
 		c.Styles = d.styleChain(laySp, masSp, master, typ)
 	} else {
 		c.Heirs = nil
-		c.Styles = d.styleChain(nil, nil, master, "")
+		// PowerPoint takes the text of a box from the file before the master.
+		c.Styles = []*ooxml.Node{d.style, treeNode(master).Kid("txStyles", "otherStyle")}
 	}
 
 	if isDiagram(k) {

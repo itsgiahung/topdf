@@ -1,6 +1,6 @@
 # How good is it?
 
-Measured on 23 December 2026 with office2pdf 0.12.1 and LibreOffice 26.8.3, on one Linux desktop with the same fonts for all. Each program ran with its default settings.
+Unless a section says otherwise, measured on 23 December 2026 with office2pdf 0.12.1 and LibreOffice 26.8.3, on one Linux desktop with the same fonts for all. Each program ran with its default settings.
 
 What the columns mean:
 
@@ -13,6 +13,27 @@ What the columns mean:
 Left out: 1 Word file whose reference PDF is damaged, and 17 sheets and slides for which we have no LibreOffice PDF.
 
 Words, place and look are means over the files; a file that was not converted counts as 0.
+
+## Against Microsoft Office 16
+
+Measured on 25 December 2026. The files are those under `tests/fixtures` of [office2pdf](https://github.com/developer0hye/office2pdf); Word, Excel and PowerPoint 16.0.19127 on Windows made the reference PDFs.
+
+| Files | | Pages | Words | Place | 95% | Look |
+| --- | --- | --- | --- | --- | --- | --- |
+| 180 `.docx` | **topdf** | 98.9% | 97.2% | 88.0% | 78.3% | 0.816 |
+| | LibreOffice | 96.7% | 96.0% | 75.1% | 62.2% | 0.698 |
+| 99 `.pptx` | **topdf** | 100% | 97.3% | 84.8% | 60.6% | 0.797 |
+| | LibreOffice | 100% | 96.8% | 82.5% | 60.6% | 0.799 |
+| 125 `.xlsx` | **topdf** | 92.0% | | | | |
+| | LibreOffice | 89.6% | | | | |
+| the 122 `.xlsx` of up to 50 pages | **topdf** | 94.3% | 92.5% | 52.0% | 27.9% | 0.474 |
+| | LibreOffice | 91.8% | 89.7% | 49.7% | 27.9% | 0.457 |
+
+- **Not a neutral test:** topdf was changed to match these PDFs, so expect less on files it has never seen. Many files are there twice, under two names.
+- Left out: files made to crash a program, files that Office did not open, and 2 sheets of which Office made an empty PDF.
+- Excel uses the paper and the screen of its computer. This one had Letter paper, so both programs were given the sheets with Letter written in where they name no size. Its screen was set to 150%, which makes rows a little lower and columns a little wider than at 100%; topdf follows 100%. Most of the ten sheets with another number of pages, and most of the low "place" of sheets, come from that.
+- office2pdf was not run in this test.
+- Still different: text on one line with a text box is hidden behind it, box and whisker charts, shadows of text, the cloud and some other shapes of old Word drawings, tables of contents that Word fills in while printing, and icons of attached files.
 
 ## Files from the web, against PDFs made by Office
 

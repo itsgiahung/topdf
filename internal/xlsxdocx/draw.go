@@ -128,8 +128,30 @@ func (p *page) draw(over *strings.Builder) string {
 		}
 		over.WriteString(runs)
 		frames.WriteString(frame)
+		if !s.chart {
+			p.trim(over, at, dx, dy)
+		}
 	}
 	return frames.String()
+}
+
+// trim paints over what of a drawing stands in the margins: it goes on, on the
+// page next to this one.
+func (p *page) trim(over *strings.Builder, at drawml.Box, dx, dy float64) {
+	x0, y0 := float64(at.X)/12700-p.left, float64(at.Y)/12700-p.top
+	x1, y1 := x0+float64(at.W)/12700, y0+float64(at.H)/12700
+	right, bottom := p.xs[len(p.xs)-1], p.ys[len(p.ys)-1]
+	const line = 2 // points: the outline stands half outside
+	for _, b := range []box{
+		{x0 - line, y0 - line, dx - x0 + line, y1 - y0 + 2*line},
+		{right, y0 - line, x1 - right + line, y1 - y0 + 2*line},
+		{x0 - line, y0 - line, x1 - x0 + 2*line, dy - y0 + line},
+		{x0 - line, bottom, x1 - x0 + 2*line, y1 - bottom + line},
+	} {
+		if b.w > line && b.h > line {
+			over.WriteString(p.shape(b, 0, false, `<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>`, ""))
+		}
+	}
 }
 
 // values reads cells for a chart. Those of a hidden sheet are not at hand.

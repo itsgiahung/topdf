@@ -164,7 +164,16 @@ func Chars(points float64, name, family string, size float64) float64 {
 }
 
 func (m *measurer) space(f font) float64 { return m.face(f).em(' ') * f.size }
-func (m *measurer) line(f font) float64  { return m.face(f).line * f.size }
+
+// line gives the height of a line in Excel, which counts whole pixels: 15 points
+// for Calibri 11, 12.75 for Arial 10, 15.75 for Times New Roman 12.
+func (m *measurer) line(f font) float64 {
+	more := 2.2
+	if strings.EqualFold(f.name, "Times New Roman") {
+		more = 2.9
+	}
+	return math.Floor(m.face(f).line*f.size*4/3+more) * .75
+}
 
 func (m *measurer) width(runs []run, f font) (w float64) {
 	for _, r := range runs {

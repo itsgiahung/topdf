@@ -46,7 +46,27 @@ var (
 // wrong ending of the name does no harm. Any error besides ErrPassword,
 // ErrUnsupported and that of ctx means a damaged file or one that is too big.
 func Convert(ctx context.Context, file []byte) ([]byte, error) {
-	docx, err := toDocx(ctx, file)
+	return Options{}.Convert(ctx, file)
+}
+
+// Paper is a size of paper.
+type Paper int
+
+const (
+	A4     Paper = iota // the default
+	Letter              // usual in North America
+)
+
+// Options are choices that Office leaves to the computer it runs on.
+type Options struct {
+	// Paper is for sheets that do not name a size themselves. Every other
+	// page keeps the size that the file gives it.
+	Paper Paper
+}
+
+// Convert is like the function Convert, with these options.
+func (o Options) Convert(ctx context.Context, file []byte) ([]byte, error) {
+	docx, err := toDocx(ctx, file, o)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -58,7 +78,7 @@ func Convert(ctx context.Context, file []byte) ([]byte, error) {
 }
 
 func wrap(err error) error {
-	for _, password := range []error{msdoc.ErrPassword, msxls.ErrPassword, msppt.ErrPassword, odtdocx.ErrPassword, odsxlsx.ErrPassword, odppptx.ErrPassword, pptxdocx.ErrPassword, xlsxdocx.ErrPassword} {
+	for _, password := range []error{ooxml.ErrPassword, msdoc.ErrPassword, msxls.ErrPassword, msppt.ErrPassword, odtdocx.ErrPassword, odsxlsx.ErrPassword, odppptx.ErrPassword, pptxdocx.ErrPassword, xlsxdocx.ErrPassword} {
 		if errors.Is(err, password) {
 			return ErrPassword
 		}
@@ -76,7 +96,7 @@ func OldVietnamese(ctx context.Context, file []byte) bool {
 	if !namesOldFont(file) { // most files, and reading one takes a while
 		return false
 	}
-	docx, err := toDocx(ctx, file)
+	docx, err := toDocx(ctx, file, Options{})
 	if err != nil {
 		return false
 	}
@@ -131,7 +151,7 @@ func namesOldFont(file []byte) bool {
 }
 
 // toDocx gives more than one document for a big workbook.
-func toDocx(ctx context.Context, file []byte) (docx [][]byte, err error) {
+func toDocx(ctx context.Context, file []byte, o Options) (docx [][]byte, err error) {
 	defer func() {
 		if r := recover(); r != nil { // a damaged file must not stop the station
 			docx, err = nil, fmt.Errorf("damaged file: %v", r)
@@ -148,7 +168,11 @@ func toDocx(ctx context.Context, file []byte) (docx [][]byte, err error) {
 	}
 	sheets := func() {
 		if err == nil {
-			docx, err = xlsxdocx.ToDocx(out)
+			paper := int64(9) // as Excel numbers them
+			if o.Paper == Letter {
+				paper = 1
+			}
+			docx, err = xlsxdocx.ToDocx(out, paper)
 		}
 	}
 	if bytes.HasPrefix(file, []byte("\xd0\xcf\x11\xe0")) {
@@ -159,7 +183,13 @@ func toDocx(ctx context.Context, file []byte) (docx [][]byte, err error) {
 		case err != nil:
 			return nil, err
 		case has("encryptedpackage"): // a new file with a password
-			return nil, ErrPassword
+			if file, err = ooxml.Decrypt(streams["encryptioninfo"], streams["encryptedpackage"], ooxml.UsualPassword); err != nil {
+				return nil, err
+			}
+			if !bytes.HasPrefix(file, []byte("PK")) { // and never a locked file in a locked file
+				return nil, ErrUnsupported
+			}
+			return toDocx(ctx, file, o)
 		case has("worddocument"):
 			next(msdoc.ToDocx)
 		case has("workbook"), has("book"):

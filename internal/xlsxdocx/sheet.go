@@ -1,6 +1,7 @@
 package xlsxdocx
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sort"
@@ -21,6 +22,7 @@ type cell struct {
 	num   float64
 	runs  []run // of a text or an error
 	style int
+	held  bool // it holds an empty text: nothing to see, but Excel prints up to it
 }
 
 type row struct {
@@ -128,7 +130,7 @@ func (b *book) readSheet(rel ooxml.Rel, area, titles string) (*sheet, error) {
 
 func (s *sheet) readSetup(root *ooxml.Node) {
 	p := root.Kid("pageSetup")
-	if size, ok := papers[p.Int("paperSize", 9)]; ok {
+	if size, ok := papers[cmp.Or(p.Int("paperSize", 0), s.b.paper)]; ok {
 		s.paper = size
 	}
 	s.landscape = p.Attr("orientation") == "landscape" || s.chart && p.Attr("orientation") != "portrait"
@@ -178,7 +180,7 @@ func (s *sheet) readCols(root *ooxml.Node) {
 	if v, ok := parseNum(f.Attr("defaultColWidth")); ok && v > 0 {
 		usual = min(v, 255) * s.b.digit
 	}
-	s.rowHeight = 15
+	s.rowHeight = s.b.fonts.line(s.b.st.fontAt(0))
 	if v, ok := parseNum(f.Attr("defaultRowHeight")); ok && v > 0 {
 		s.rowHeight = min(v, 409.5)
 	}
@@ -285,9 +287,10 @@ func (b *book) readCell(n *ooxml.Node) (c cell, formula string) {
 		}
 	}
 	if (c.kind == 't' || c.kind == 'e') && textOf(c.runs) == "" {
-		c.kind = 0
+		c.kind, c.held = 0, true
 	}
 	if f := n.Kid("f"); f != nil && v == "" {
+		c.held = true
 		formula = f.Text
 	}
 	return c, formula
@@ -416,12 +419,12 @@ func (s *sheet) measure() {
 			x := s.b.st.at(k.style)
 			if open {
 				f := s.b.st.fontAt(x.font)
-				h := s.b.fonts.line(f) + .7
+				h := s.b.fonts.line(f)
 				if k.kind == 't' && strings.ContainsFunc(textOf(k.runs), func(r rune) bool { return r >= 0x2E80 }) {
 					h = 1.45*f.size + .7 // East Asian fonts are higher
 				}
 				if k.kind == 't' && x.wrap && x.turn == 0 {
-					h = heightOf(s.b.fonts.layOut(k.runs, f, s.width(k.col)-2*inset, true)) + .7
+					h = heightOf(s.b.fonts.layOut(k.runs, f, s.width(k.col)-2*inset, true))
 				}
 				r.height = min(409.5, max(r.height, h))
 			}
@@ -503,32 +506,26 @@ func (s *sheet) colAt(x float64) int {
 	return max(1, sort.Search(maxCol, func(c int) bool { return s.colX[c+1] > x }))
 }
 
-// used gives the last row and column that show something. Where many rows or
-// columns behind the last text look the same, someone gave the whole sheet
-// borders, and nobody wants a thousand pages of them.
+// counts tells whether Excel prints up to a cell: for a value, even an empty
+// text, a border or a fill, even a white one.
+func (s *sheet) counts(k cell) bool { return k.kind != 0 || k.held || s.b.st.marked(k.style) }
+
+// used gives the last row and column that Excel prints.
 func (s *sheet) used() (rows, cols int) {
-	const sameRows, sameCols = 84, 30                      // as LibreOffice has it
-	lookRow, lookCol := map[int]uint64{}, map[int]uint64{} // what the empty cells of each look like
-	lastRow, lastCol := 0, 0
 	for _, n := range s.order {
 		r := s.rows[n]
 		if r.height == 0 {
 			continue
 		}
 		for _, k := range r.cells {
-			if k.kind != 0 {
+			if s.counts(k) {
 				rows, cols = n, max(cols, k.col)
-			} else if s.b.st.shows(k.style) {
-				lookRow[n] = lookRow[n]*31 + uint64(k.col)*maxRow + uint64(k.style) + 1
-				lookCol[k.col] = lookCol[k.col]*31 + uint64(n)*maxRow + uint64(k.style) + 1
-				lastRow, lastCol = n, max(lastCol, k.col)
 			}
 		}
 		for _, p := range r.spills {
 			cols = max(cols, p.to)
 		}
 	}
-	rows, cols = formatted(rows, lastRow, sameRows, lookRow), formatted(cols, lastCol, sameCols, lookCol)
 	for _, m := range s.merges {
 		if k := s.rows[m.r0].cell(m.c0); k != nil && k.kind != 0 {
 			rows, cols = max(rows, m.r1), max(cols, m.c1)
@@ -540,25 +537,6 @@ func (s *sheet) used() (rows, cols int) {
 		}
 	}
 	return rows, cols
-}
-
-// formatted goes on from the last row or column with text to the last one that
-// shows, or to where the first long stretch of equal ones begins.
-func formatted(text, last, same int, look map[int]uint64) int {
-	for i := text + 1; i <= last; {
-		j := i
-		for j < last && look[j+1] == look[i] {
-			j++
-		}
-		if j+1-i >= same {
-			break
-		}
-		if look[i] != 0 {
-			text = j
-		}
-		i = j + 1
-	}
-	return text
 }
 
 // parseNum reads a number as XML has it.

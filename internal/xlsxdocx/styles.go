@@ -194,10 +194,9 @@ func (st *styles) diagonalAt(i int) diagonal {
 }
 
 // shows tells whether an empty cell of this format can be seen.
-func (st *styles) shows(i int) bool {
+func (st *styles) marked(i int) bool {
 	x := st.at(i)
-	fill := st.fillAt(x.fill) // people paint whole sheets white to hide the grid
-	return fill != "" && fill != "FFFFFF" || st.borderAt(x.border) != border{} || st.diagonalAt(i).style != ""
+	return st.fillAt(x.fill) != "" || st.borderAt(x.border) != border{} || st.diagonalAt(i).style != ""
 }
 
 // code gives a number format as it is written.

@@ -8,19 +8,11 @@ import (
 	"testing"
 )
 
-func TestEscapesAndFormattedColumns(t *testing.T) {
+func TestEscapes(t *testing.T) {
 	for in, want := range map[string]string{"a_x000A_b": "a\nb", "_x0041_": "A", "_x0001_z": "z", "_xZZZZ_": "_xZZZZ_", "plain": "plain"} {
 		if got := unescape(in); got != want {
 			t.Errorf("%q = %q, want %q", in, got, want)
 		}
-	}
-	// Columns formatted alike far past the text are not part of the print.
-	look := map[int]uint64{3: 1, 4: 2}
-	for i := 5; i <= 30; i++ {
-		look[i] = 7
-	}
-	if got := formatted(2, 30, 10, look); got != 4 {
-		t.Error(got)
 	}
 }
 

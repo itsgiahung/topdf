@@ -317,7 +317,7 @@ func TestChart(t *testing.T) {
 		`<a:srgbClr val="ED7D31"/>`,           // the colour of the one series
 		`<c:pt idx="0"><c:v>1.0</c:v></c:pt>`, // numbers as text, as formatted
 		`<c:pt idx="1"><c:v>2.5</c:v></c:pt>`,
-		`<c:pt idx="0"><c:v>Series 1</c:v></c:pt>`, // a name that the file does not give
+		`<c:pt idx="0"><c:v>Series1</c:v></c:pt>`, // a name that the file does not give
 	)
 	for _, bad := range []string{"lineChart", "externalData", "extLst", ` r:id=`, "schemeClr"} {
 		if strings.Contains(out, bad) {
@@ -327,6 +327,27 @@ func TestChart(t *testing.T) {
 	if strings.Count(out, "<c:barChart>") != 1 || strings.Count(out, "<c:ser>") != 1 {
 		t.Errorf("not one type and one series: %s", out)
 	}
+}
+
+// Designs of PowerPoint lay a shape in the colour of the page over the slide.
+func TestShapeOfThePage(t *testing.T) {
+	sp := `<p:sp useBgFill="1"><p:spPr><a:prstGeom prst="rect"/></p:spPr><p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style></p:sp>`
+	c := newContext(t, nil)
+	if _, err := c.Backdrop(node(t, `<p:bg><p:bgPr><a:solidFill><a:srgbClr val="123456"/></a:solidFill></p:bgPr></p:bg>`), Box{W: 9, H: 9}); err != nil {
+		t.Fatal(err)
+	}
+	if got := drawXML(t, c, sp, Box{W: 100, H: 50}); !strings.Contains(got, "123456") || strings.Contains(got, "4472C4") {
+		t.Errorf("not in the colour of the page: %s", got)
+	}
+}
+
+// The heading of a table is white although a:fontRef, beside it, says black.
+func TestHeadingColour(t *testing.T) {
+	c := newContext(t, nil)
+	tc := node(t, `<a:tc><a:txBody><a:p><a:r><a:t>head</a:t></a:r></a:p></a:txBody></a:tc>`)
+	style := node(t, `<a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:srgbClr val="FEFEFE"/></a:tcTxStyle></a:firstRow>`)
+	got, _ := c.cellText(tc, []*ooxml.Node{style})
+	want(t, got, "FEFEFE")
 }
 
 func TestTableCells(t *testing.T) {

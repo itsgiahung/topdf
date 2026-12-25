@@ -15,6 +15,13 @@ func (c *Context) sp(n *ooxml.Node, box Box, grp *ooxml.Node) error {
 	outer := c.turned
 	c.turned, c.size = c.turned.with(spPr.Kid("xfrm")), box
 	fill, filled := c.fill(spPr, style, grp)
+	if n.Bool("useBgFill", false) {
+		// shortcut: none where the page has a picture, whose part it would show.
+		fill, filled = `<a:noFill/>`, false
+		if c.back != nil && c.back.Name != "blipFill" {
+			fill, filled = c.fillXML(c.back, c.backPh, nil, 0)
+		}
+	}
 	c.turned = outer
 	line, lined := c.line(spPr, style, "")
 	tx := n.Kid("txBody")
@@ -186,8 +193,38 @@ func (c *Context) preview(n *ooxml.Node, box Box) error {
 		if pic != nil && pic.Name == "pic" {
 			return c.pic(pic, box)
 		}
+		if id := k.Attr("spid"); id != "" {
+			c.oldPreview(id, box)
+		}
 	}
 	return nil
+}
+
+// oldPreview draws the picture that the VML drawing of the slide has for an
+// object, as PowerPoint 2007 wrote it.
+func (c *Context) oldPreview(id string, box Box) {
+	for _, r := range c.Rels {
+		if r.Type != "vmlDrawing" {
+			continue
+		}
+		root, err := c.File.XML(r.Target)
+		if err != nil {
+			continue // VML need not be XML
+		}
+		rels, _ := c.File.Rels(r.Target)
+		for _, s := range root.All("shape") {
+			image := rels[s.Kid("imagedata").RID("relid")].Target
+			if s.Attr("id") != id || image == "" {
+				continue
+			}
+			if data, err := c.File.Part(image); err == nil && len(data) > 0 {
+				if pic := c.Doc.Picture(image, data); pic != "" {
+					c.add(c.anchor(box, c.pictureXML(box, pic, "", "", "")), "")
+				}
+			}
+			return
+		}
+	}
 }
 
 // Picture puts the picture of a part at a place.

@@ -115,8 +115,7 @@ func (s *sheet) fit(areas []rect) float64 {
 	return float64(low) / 100
 }
 
-// pages gives the printed pages of a sheet, at most room. Pages without
-// anything on them are left out.
+// pages gives the printed pages of a sheet, at most room.
 func (s *sheet) pages(room int) (out []*page) {
 	if room <= 0 {
 		return nil
@@ -159,28 +158,29 @@ func (s *sheet) pages(room int) (out []*page) {
 	tried := 0
 	for _, a := range areas {
 		rows, cols := s.splitRows(a, scale, rowBreaks, 5000), s.splitCols(a, scale, colBreaks, 5000)
-		put := func(r, c [2]int) bool {
-			tried++
-			if s.shows(rect{r[0], c[0], r[1], c[1]}) {
-				out = append(out, s.page(r, c, scale))
-			}
-			return len(out) < room && tried < 20_000
-		}
+		at := func(i, j int) (r, c [2]int) { return rows[j], cols[i] }
+		bands, long := len(cols), len(rows)
 		if s.across {
-			for _, r := range rows {
-				for _, c := range cols {
-					if !put(r, c) {
-						return out
-					}
-				}
-			}
-			continue
+			at = func(i, j int) (r, c [2]int) { return rows[i], cols[j] }
+			bands, long = long, bands
 		}
-		for _, c := range cols {
-			for _, r := range rows {
-				if !put(r, c) {
+		for i := range bands {
+			// Excel prints every page of a band up to the last one with something in it.
+			end := long
+			for ; end > 0; end-- {
+				if tried++; tried > 20_000 {
 					return out
 				}
+				if r, c := at(i, end-1); s.shows(rect{r[0], c[0], r[1], c[1]}) {
+					break
+				}
+			}
+			for j := range end {
+				if len(out) >= room {
+					return out
+				}
+				r, c := at(i, j)
+				out = append(out, s.page(r, c, scale))
 			}
 		}
 	}
@@ -189,6 +189,11 @@ func (s *sheet) pages(room int) (out []*page) {
 
 // shows tells whether there is anything to see in a part of the sheet.
 func (s *sheet) shows(a rect) bool {
+	for c := a.c0; c <= a.c1; c++ {
+		if s.colStyle[c] >= 0 && s.b.st.marked(int(s.colStyle[c])) && s.width(c) > 0 {
+			return true
+		}
+	}
 	i, _ := slices.BinarySearch(s.order, a.r0)
 	for ; i < len(s.order) && s.order[i] <= a.r1; i++ {
 		r := s.rows[s.order[i]]
@@ -197,7 +202,7 @@ func (s *sheet) shows(a rect) bool {
 		}
 		j, _ := slices.BinarySearchFunc(r.cells, a.c0, func(k cell, c int) int { return k.col - c })
 		for ; j < len(r.cells) && r.cells[j].col <= a.c1; j++ {
-			if k := r.cells[j]; s.width(k.col) > 0 && (k.kind != 0 || s.b.st.shows(k.style)) {
+			if k := r.cells[j]; s.width(k.col) > 0 && s.counts(k) {
 				return true
 			}
 		}

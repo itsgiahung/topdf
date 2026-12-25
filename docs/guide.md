@@ -27,6 +27,7 @@ go install github.com/itsgiahung/topdf/cmd/topdf@latest
 
 ```bash
 topdf letter.doc letter.pdf          # one file
+topdf -paper letter list.xlsx list.pdf  # Letter, for sheets that name no paper size
 topdf - - < sheet.xlsx > sheet.pdf   # - is standard input or output
 topdf --version
 ```

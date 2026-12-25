@@ -73,7 +73,7 @@ func handler() http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), maxTime)
 		defer cancel()
-		pdf, err := topdf.Convert(ctx, file)
+		pdf, err := options.Convert(ctx, file)
 		switch {
 		case errors.Is(err, topdf.ErrPassword), errors.Is(err, topdf.ErrUnsupported):
 			http.Error(w, err.Error(), http.StatusUnsupportedMediaType)

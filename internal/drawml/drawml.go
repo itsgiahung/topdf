@@ -40,6 +40,8 @@ type Context struct {
 	// shortcut: anchorCtr puts the whole text in the middle of its shape; each
 	// line is centred here, which differs for left-aligned lines of unequal length.
 	middle  bool
+	back    *ooxml.Node // the fill of the page, for shapes that take it
+	backPh  string
 	stacked bool // the text in hand stands one letter under the other
 }
 
@@ -109,6 +111,7 @@ func (c *Context) Backdrop(bg *ooxml.Node, box Box) (string, error) {
 		f = c.styleEntry("bgFillStyleLst", ref.Int("idx", 0)-1000)
 		ph, _, _ = c.Theme.Color(ref, c.Roles, "")
 	}
+	c.back, c.backPh = f, ph
 	if f == nil {
 		return "", nil
 	}

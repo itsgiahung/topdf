@@ -43,7 +43,7 @@ func TestDamagedFiles(t *testing.T) {
 			bad := damage(r, data)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			start := time.Now()
-			_, err := toDocx(ctx, bad)
+			_, err := toDocx(ctx, bad, Options{})
 			cancel()
 			if took := time.Since(start); took > 10*time.Second {
 				t.Errorf("%s round %d took %v", name, i, took)

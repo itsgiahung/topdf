@@ -47,6 +47,16 @@ pdf, err := topdf.Convert(ctx, file) // vào []byte, ra []byte
 
 ## Tốt đến đâu
 
+So với PDF do chính Microsoft Office 16 xuất ra, tỉ lệ tệp **đúng số trang**:
+
+| Tệp | topdf | LibreOffice |
+| --- | --- | --- |
+| 180 `.docx` | **99%** | 97% |
+| 99 `.pptx` | 100% | 100% |
+| 125 `.xlsx` | **92%** | 90% |
+
+`topdf` đã được chỉnh theo bộ tệp này, nên tệp lạ có thể kém hơn.
+
 Tỉ lệ tệp ra **đúng số trang**, trên bộ 429 tệp thử của [office2pdf](https://github.com/developer0hye/office2pdf), lấy LibreOffice làm chuẩn:
 
 | Tệp | topdf | office2pdf |

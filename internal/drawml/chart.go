@@ -78,6 +78,9 @@ func (c *Context) spellOut(root *ooxml.Node) {
 
 	var series []*ooxml.Node
 	for _, kind := range chart.Kid("plotArea").Kids {
+		if strings.HasSuffix(kind.Name, "Ax") {
+			greyLines(kind)
+		}
 		if !chartKinds[kind.Name] {
 			continue
 		}
@@ -92,13 +95,16 @@ func (c *Context) spellOut(root *ooxml.Node) {
 	if len(series) == 1 {
 		name = textOf(series[0].Kid("tx", "strRef", "strCache", "pt", "v"))
 	}
-	auto := name != "" && name != "Series 1" && deleted != nil && !deleted.Bool("val", true)
+	auto := name != "" && name != "Series1" && deleted != nil && !deleted.Bool("val", true)
 	if title == nil && auto {
 		title = &ooxml.Node{Name: "title"}
 		chart.Kids = append([]*ooxml.Node{title}, chart.Kids...)
 	}
 	if title == nil {
 		return
+	}
+	if len(series) > 1 {
+		name = "Chart Title" // what Office shows until someone types one
 	}
 	if tx := title.Kid("tx"); tx == nil && name != "" && !deleted.Bool("val", false) {
 		title.Kids = append([]*ooxml.Node{{Name: "tx", Kids: []*ooxml.Node{strRef("A1", []string{name})}}}, title.Kids...)
@@ -108,6 +114,19 @@ func (c *Context) spellOut(root *ooxml.Node) {
 		title.Kids = append(title.Kids, textPr(base*6/5, true))
 	}
 	bodyFont(title)
+}
+
+// greyLines gives an axis and its grid the grey that Office draws them in when
+// the file does not say.
+func greyLines(axis *ooxml.Node) {
+	spPr := &ooxml.Node{Name: "spPr", Kids: []*ooxml.Node{{Name: "ln",
+		Attrs: []xml.Attr{{Name: xml.Name{Local: "w"}, Value: "9525"}}, Kids: []*ooxml.Node{solidColour("868686")}}}}
+	if grid := axis.Kid("majorGridlines"); grid != nil && grid.Kid("spPr") == nil {
+		grid.Kids = append(grid.Kids, spPr)
+	}
+	if axis.Kid("spPr") == nil {
+		axis.Kids = put(axis.Kids, "spPr", spPr, "tickLblPos", "minorTickMark", "majorTickMark", "numFmt", "title", "majorGridlines", "axPos")
+	}
 }
 
 // bodyFont writes the font of the theme into a title that names none.
@@ -402,7 +421,7 @@ func (c *Context) fixSeries(ser *ooxml.Node, index int, accent string) bool {
 			name = textOf(tx.Kid("strRef", "strCache", "pt", "v"))
 		}
 	} else {
-		name = "Series " + strconv.Itoa(index)
+		name = "Series" + strconv.Itoa(index)
 	}
 	tx := &ooxml.Node{Name: "tx", Kids: []*ooxml.Node{strRef("B"+strconv.Itoa(index), []string{name})}}
 	ser.Kids = put(ser.Kids, "tx", tx, "idx", "order")

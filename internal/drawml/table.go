@@ -486,8 +486,11 @@ func (c *Context) cellText(tc *ooxml.Node, parts []*ooxml.Node) (string, bool) {
 				italic = ts.Attr("i")
 			}
 			if colour == "" {
-				if rgb, _, ok := c.Theme.Color(ts, c.Roles, ""); ok {
-					colour = rgb
+				for _, k := range ts.Kids { // a:fontRef holds a colour too, which PowerPoint ignores
+					if rgb, _, ok := c.Theme.Color(k, c.Roles, ""); ok && k.Name != "fontRef" {
+						colour = rgb
+						break
+					}
 				}
 			}
 		}

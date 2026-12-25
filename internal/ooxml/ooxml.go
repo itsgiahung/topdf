@@ -9,8 +9,13 @@ import (
 	"errors"
 	"io"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/unicode"
 )
 
 var (
@@ -113,6 +118,20 @@ func (f *File) XML(name string) (*Node, error) {
 	data, err := f.Part(name)
 	if data == nil || err != nil {
 		return nil, err
+	}
+	return f.parse(data)
+}
+
+// encoded finds the encoding that the first line of a part names.
+var encoded = regexp.MustCompile(`^<\?xml[^>]*encoding=["']([\w-]+)`)
+
+func (f *File) parse(data []byte) (*Node, error) {
+	if bytes.HasPrefix(data, []byte("\xff\xfe")) || bytes.HasPrefix(data, []byte("\xfe\xff")) {
+		data, _ = unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder().Bytes(data)
+	} else if m := encoded.FindSubmatch(data); m != nil && !utf8.Valid(data) {
+		if e, err := htmlindex.Get(string(m[1])); err == nil {
+			data, _ = e.NewDecoder().Bytes(data)
+		}
 	}
 	d := NewTokens(data)
 	top := &Node{}

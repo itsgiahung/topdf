@@ -93,7 +93,7 @@ func TestRefused(t *testing.T) {
 func TestParts(t *testing.T) {
 	var docs [][]byte
 	for _, text := range []string{`one(1 0 R)\page two`, `three`} {
-		docx, err := toDocx(context.Background(), []byte(`{\rtf1 `+text+`}`))
+		docx, err := toDocx(context.Background(), []byte(`{\rtf1 `+text+`}`), Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
