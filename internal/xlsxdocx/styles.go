@@ -72,6 +72,7 @@ type dxf struct {
 }
 
 type styles struct {
+	saving  bool // a white fill is nothing to see
 	codes   map[int]string
 	parsed  map[int]*numFmt
 	fonts   []font
@@ -193,10 +194,11 @@ func (st *styles) diagonalAt(i int) diagonal {
 	return diagonal{}
 }
 
-// shows tells whether an empty cell of this format can be seen.
+// marked tells whether Excel prints up to an empty cell of this format.
 func (st *styles) marked(i int) bool {
 	x := st.at(i)
-	return st.fillAt(x.fill) != "" || st.borderAt(x.border) != border{} || st.diagonalAt(i).style != ""
+	fill := st.fillAt(x.fill)
+	return fill != "" && !(st.saving && fill == "FFFFFF") || st.borderAt(x.border) != border{} || st.diagonalAt(i).style != ""
 }
 
 // code gives a number format as it is written.

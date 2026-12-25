@@ -1,5 +1,9 @@
 # Changes
 
+## v0.2.1 - 2026-12-25
+
+- `topdf -skip-blank`, or `Options{SkipBlank: true}` in Go, leaves out the blank pages that Excel prints between others.
+
 ## v0.2.0 - 2026-12-25
 
 - `topdf -d FOLDER FILE...` converts many files at once.

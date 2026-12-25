@@ -28,6 +28,7 @@ const usage = `usage: topdf FILE OUT.pdf          (- is standard input or output
        topdf serve [ADDRESS]       convert over HTTP, default ` + defaultAddr + `
 
 Before these: -paper letter    for sheets that name no paper size (default a4)
+              -skip-blank      leave out blank pages of sheets
 
 Reads .docx .doc .rtf .odt .xlsx .xls .ods .pptx .ppt .odp, told by their content.
   -h, --help      show this
@@ -45,9 +46,18 @@ func main() {
 		}
 	}
 	args := os.Args[1:]
-	if len(args) > 1 && args[0] == "-paper" {
+	for len(args) > 1 {
+		if args[0] == "-skip-blank" {
+			options.SkipBlank = true
+			args = args[1:]
+			continue
+		}
+		if args[0] != "-paper" {
+			break
+		}
 		switch strings.ToLower(args[1]) {
 		case "a4":
+			options.Paper = topdf.A4
 		case "letter":
 			options.Paper = topdf.Letter
 		default:

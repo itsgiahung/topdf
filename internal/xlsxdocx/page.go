@@ -180,6 +180,9 @@ func (s *sheet) pages(room int) (out []*page) {
 					return out
 				}
 				r, c := at(i, j)
+				if s.b.saving && j < end-1 && !s.shows(rect{r[0], c[0], r[1], c[1]}) {
+					continue
+				}
 				out = append(out, s.page(r, c, scale))
 			}
 		}

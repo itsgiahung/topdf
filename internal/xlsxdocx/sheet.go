@@ -507,8 +507,11 @@ func (s *sheet) colAt(x float64) int {
 }
 
 // counts tells whether Excel prints up to a cell: for a value, even an empty
-// text, a border or a fill, even a white one.
-func (s *sheet) counts(k cell) bool { return k.kind != 0 || k.held || s.b.st.marked(k.style) }
+// text, a border or a fill, even a white one. An empty text and a white fill do
+// not count when paper is to be saved.
+func (s *sheet) counts(k cell) bool {
+	return k.kind != 0 || k.held && !s.b.saving || s.b.st.marked(k.style)
+}
 
 // used gives the last row and column that Excel prints.
 func (s *sheet) used() (rows, cols int) {

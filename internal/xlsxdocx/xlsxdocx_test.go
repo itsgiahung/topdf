@@ -48,12 +48,12 @@ func workbook(sheet string, more parts) []byte {
 // XML must be well formed, and what relationships name must be there.
 func convert(t *testing.T, file []byte) (bodies []string) {
 	t.Helper()
-	return convertOn(t, file, 9)
+	return convertOn(t, file, 9, false)
 }
 
-func convertOn(t *testing.T, file []byte, paper int64) (bodies []string) {
+func convertOn(t *testing.T, file []byte, paper int64, saving bool) (bodies []string) {
 	t.Helper()
-	docs, err := ToDocx(file, paper)
+	docs, err := ToDocx(file, paper, saving)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,6 +201,10 @@ func TestBlankPages(t *testing.T) {
 		if sections(body) != c.pages {
 			t.Errorf("%s: %d pages, not %d", name, sections(body), c.pages)
 		}
+		saved := convertOn(t, workbook(`<sheetData><row r="1">`+str("A1", "x")+`</row>`+c.row+`<row r="260">`+str("A260", "y")+`</row></sheetData>`, c.more), 9, true)[0]
+		if check(t, name, saved, ">y<"); sections(saved) != 2 {
+			t.Errorf("%s: %d pages, not the 2 with something on them", name, sections(saved))
+		}
 	}
 }
 
@@ -210,7 +214,7 @@ func TestPaper(t *testing.T) {
 		paper int64
 		want  string
 	}{{"", 9, `w:w="11906"`}, {"", 1, `w:w="12240"`}, {`<pageSetup paperSize="9"/>`, 1, `w:w="11906"`}} {
-		body := convertOn(t, workbook(`<sheetData><row r="1">`+str("A1", "x")+`</row></sheetData>`+c.setup, nil), c.paper)[0]
+		body := convertOn(t, workbook(`<sheetData><row r="1">`+str("A1", "x")+`</row></sheetData>`+c.setup, nil), c.paper, false)[0]
 		check(t, "paper", body, c.want)
 	}
 }
@@ -264,7 +268,7 @@ func TestDrawings(t *testing.T) {
 	check(t, "shape", body, "ellipse", "ABCDEF", "inside")
 
 	file := workbook(sheet, with(`<xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="c"/></a:graphicData></a:graphic></xdr:graphicFrame>`))
-	docs, err := ToDocx(file, 9)
+	docs, err := ToDocx(file, 9, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +329,7 @@ func TestEmbeddedObject(t *testing.T) {
 func TestBreaksWhenFittedWide(t *testing.T) {
 	file := workbook(`<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData>`+
 		`<pageSetup fitToHeight="0"/><rowBreaks><brk id="1"/></rowBreaks>`, nil)
-	docs, err := ToDocx(file, 9)
+	docs, err := ToDocx(file, 9, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +340,7 @@ func TestBreaksWhenFittedWide(t *testing.T) {
 }
 
 func TestPassword(t *testing.T) {
-	if _, err := ToDocx([]byte("\xd0\xcf\x11\xe0 and so on"), 9); !errors.Is(err, ErrPassword) {
+	if _, err := ToDocx([]byte("\xd0\xcf\x11\xe0 and so on"), 9, false); !errors.Is(err, ErrPassword) {
 		t.Error(err)
 	}
 }
@@ -364,7 +368,7 @@ func TestManyDocuments(t *testing.T) {
 func calm(t *testing.T, what string, file []byte, most time.Duration) {
 	t.Helper()
 	start := time.Now()
-	docs, err := ToDocx(file, 9)
+	docs, err := ToDocx(file, 9, false)
 	if err == nil && len(docs) == 0 {
 		t.Errorf("%s: neither a document nor an error", what)
 	}

@@ -31,8 +31,9 @@ const (
 
 // ToDocx converts a workbook: a big one into several documents, whose pages
 // follow one another. paper is Excel's number of the size for sheets that name
-// none: 9 is A4, 1 is Letter. A damaged file gives ooxml.ErrBroken.
-func ToDocx(file []byte, paper int64) (docx [][]byte, err error) {
+// none: 9 is A4, 1 is Letter. saving leaves out the pages that Excel prints with
+// nothing on them. A damaged file gives ooxml.ErrBroken.
+func ToDocx(file []byte, paper int64, saving bool) (docx [][]byte, err error) {
 	defer func() {
 		if recover() != nil {
 			docx, err = nil, ooxml.ErrBroken
@@ -45,7 +46,7 @@ func ToDocx(file []byte, paper int64) (docx [][]byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &book{f: f, paper: paper, fonts: &measurer{room: 50_000_000}, work: 20_000_000}
+	b := &book{f: f, paper: paper, saving: saving, fonts: &measurer{room: 50_000_000}, work: 20_000_000}
 	if err := b.open(); err != nil {
 		return nil, err
 	}
@@ -67,6 +68,7 @@ type book struct {
 	layer  int // of the last thing drawn over a page
 	d1904  bool
 	paper  int64 // for sheets that name none
+	saving bool  // no blank pages
 }
 
 func (b *book) open() error {
@@ -95,6 +97,7 @@ func (b *book) open() error {
 		return err
 	}
 	b.st = readStyles(look, b.theme)
+	b.st.saving = b.saving
 	b.start()
 	b.digit = b.fonts.digit(b.st.fontAt(0))
 	strs, err := b.f.XML("xl/sharedStrings.xml")

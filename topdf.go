@@ -62,6 +62,9 @@ type Options struct {
 	// Paper is for sheets that do not name a size themselves. Every other
 	// page keeps the size that the file gives it.
 	Paper Paper
+	// SkipBlank leaves out the pages of a sheet that have nothing on them.
+	// Excel prints those that stand before one that has.
+	SkipBlank bool
 }
 
 // Convert is like the function Convert, with these options.
@@ -172,7 +175,7 @@ func toDocx(ctx context.Context, file []byte, o Options) (docx [][]byte, err err
 			if o.Paper == Letter {
 				paper = 1
 			}
-			docx, err = xlsxdocx.ToDocx(out, paper)
+			docx, err = xlsxdocx.ToDocx(out, paper, o.SkipBlank)
 		}
 	}
 	if bytes.HasPrefix(file, []byte("\xd0\xcf\x11\xe0")) {
