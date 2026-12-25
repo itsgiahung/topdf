@@ -771,6 +771,16 @@
          },
          fill,
          stroke_color: stroked.then_some(stroke_color),
+--- a/src/docx/headers_footers.rs
++++ b/src/docx/headers_footers.rs
+@@ -118,6 +118,7 @@
+         line_unit: 12.0,
+         text_width: 0.0,
+         in_text_box: false,
++        boxes_flow: false,
+     };
+     let mut lists = ListCounters::default();
+ 
 --- a/src/docx/images.rs
 +++ b/src/docx/images.rs
 @@ -138,7 +138,11 @@
@@ -799,9 +809,57 @@
                  image = inline_picture(container, ctx, display_w, display_h);
              }
          }
+--- a/src/docx/media.rs
++++ b/src/docx/media.rs
+@@ -149,6 +149,20 @@
+     })
+ }
+ 
++/// opencapt: a picture of nothing that keeps room for an inline text box.
++pub(super) fn slot_picture(media: &mut MediaParts, slot: usize, w: f32, h: f32) -> Option<EmbeddedImage> {
++    const DOT: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 248, 15, 0, 1, 1, 1, 0, 177, 56, 246, 20, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
++    media.pictures += 1;
++    Some(EmbeddedImage {
++        id: media.pictures,
++        slot: Some(slot),
++        decorative: true,
++        display_width: w,
++        display_height: h,
++        ..image_part(DOT.to_vec())?
++    })
++}
++
+ fn read_media_part<R: Read + Seek>(
+     zip: &mut zip::ZipArchive<R>,
+     path: &str,
+@@ -165,10 +179,15 @@
+     } else if let Some(png) = gif_or_tiff_to_png(&data) {
+         data = png;
+     }
++    image_part(data)
++}
++
++fn image_part(data: Vec<u8>) -> Option<EmbeddedImage> {
+     let (pw, ph, fmt, components) = image_dimensions(&data)?;
+     Some(EmbeddedImage {
+         id: 0,
+         is_ole_preview: false,
++        slot: None,
+         alt: None,
+         decorative: false,
+         data: std::sync::Arc::new(data),
 --- a/src/docx/mod.rs
 +++ b/src/docx/mod.rs
-@@ -360,7 +360,7 @@
+@@ -109,6 +109,8 @@
+     pub(in crate::docx) text_width: f32,
+     /// Parsing a text box's story (`images::parse_run_drawing`).
+     pub(in crate::docx) in_text_box: bool,
++    /// opencapt: in a paragraph of the body, where inline boxes stand among words.
++    pub(in crate::docx) boxes_flow: bool,
+ }
+ 
+ #[derive(Default)]
+@@ -360,7 +362,7 @@
      let width_pt = node
          .attribute((WML_NS, "sz"))
          .and_then(|v| v.parse::<f32>().ok())
@@ -810,7 +868,7 @@
          .unwrap_or(0.5);
      let space_pt = node
          .attribute((WML_NS, "space"))
-@@ -461,7 +461,7 @@
+@@ -461,7 +463,7 @@
      let width = n
          .attribute((WML_NS, "sz"))
          .and_then(|v| v.parse::<f32>().ok())
@@ -819,7 +877,7 @@
          .unwrap_or(0.5);
      let color = n.attribute((WML_NS, "color")).and_then(parse_hex_color);
      CellBorder::visible(color, width, border_style(val))
-@@ -956,9 +956,30 @@
+@@ -956,9 +958,30 @@
  ) -> Option<String> {
      let mut content = String::new();
      zip.by_name(name).ok()?.read_to_string(&mut content).ok()?;
@@ -850,7 +908,7 @@
  /// Word reads a run's properties split over two adjacent `w:rPr` elements as
  /// one: french_sexual_health's URLs carry the Hyperlink style in the first
  /// and `sz` 18 in the second, and Word draws them blue, underlined and 9pt.
-@@ -1171,6 +1192,7 @@
+@@ -1171,6 +1194,7 @@
      let xml_content = read_zip_text(zip, "word/document.xml").ok_or_else(|| {
          Error::InvalidDocx("missing word/document.xml (is this a DOCX file?)".into())
      })?;
@@ -858,7 +916,15 @@
  
      let xml = roxmltree::Document::parse(&xml_content)
          .map_err(|e| Error::InvalidDocx(format!("word/document.xml: {e}")))?;
-@@ -1225,6 +1247,7 @@
+@@ -1218,6 +1242,7 @@
+         line_unit: line_units.first().copied().unwrap_or(12.0),
+         text_width: text_widths.first().copied().unwrap_or(0.0),
+         in_text_box: false,
++        boxes_flow: false,
+     };
+ 
+     let mut sections: Vec<Section> = Vec::new();
+@@ -1225,6 +1250,7 @@
      let mut lists = numbering::ListCounters::default();
      // numId of the previous body block when it was a list paragraph.
      let mut prev_list_num_id: Option<String> = None;
@@ -866,7 +932,7 @@
  
      for node in collect_block_nodes(body, markup) {
          if node.tag_name().namespace() != Some(WML_NS) {
-@@ -1234,9 +1257,15 @@
+@@ -1234,9 +1260,15 @@
              "tbl" => {
                  ctx.fields = Default::default();
                  let table = parse_table_node(node, &mut ctx, &mut lists);
@@ -882,9 +948,13 @@
              "p" => {
                  let ppr = wml(node, "pPr");
                  let (_, para_style) = styles.paragraph_style_of(ppr);
-@@ -1251,6 +1280,10 @@
+@@ -1249,8 +1281,14 @@
+                     style_num_id: para_style.and_then(|s| s.num_id.clone()),
+                     style_num_ilvl: para_style.and_then(|s| s.num_ilvl),
                  };
++                ctx.boxes_flow = true;
                  let mut para = paragraph::build_paragraph(node, &mut ctx, &mut lists, &opts);
++                ctx.boxes_flow = false;
                  let mark_deleted = para.mark_deleted;
 +                if std::mem::take(&mut page_break) {
 +                    para.page_break_before = true;
@@ -893,7 +963,7 @@
  
                  // Final view: a deleted paragraph mark joins its text to the
                  // next paragraph, which keeps its own properties (Word online
-@@ -2041,6 +2074,13 @@
+@@ -2041,6 +2079,13 @@
      // --- Theme color key resolution ---
  
      #[test]
@@ -941,7 +1011,69 @@
              ..self.minimal_run()
          }
      }
-@@ -1607,6 +1610,19 @@
+@@ -1147,13 +1150,24 @@
+ 
+ macro_rules! handle_drawing_result {
+     ($result:expr, $fmt:expr, $runs:expr, $floating_images:expr, $textboxes:expr,
+-     $inline_chart:expr, $smartart:expr, $connectors:expr, $pending:expr, $line:expr) => {
++     $inline_chart:expr, $smartart:expr, $connectors:expr, $pending:expr, $line:expr, $ctx:ident) => {
+         // Flattened groups contain only leaf shapes, never nested Groups
+         let mut items = match $result {
+             Some(RunDrawingResult::Group(items)) => items,
+             Some(item) => vec![item],
+             None => Vec::new(),
+         };
++        // opencapt: the room an inline box takes among the words.
++        if let [RunDrawingResult::TextBox(tb)] = items.as_mut_slice()
++            && $ctx.boxes_flow
++            && !$ctx.in_text_box
++            && tb.on_line
++            && let Some(img) =
++                super::media::slot_picture($ctx.media, $runs.len(), tb.width_pt, tb.height_pt)
++        {
++            tb.slot = Some($runs.len());
++            $runs.push($fmt.picture_run(img));
++        }
+         place_on_line(
+             &mut items,
+             &mut $line,
+@@ -1183,6 +1197,35 @@
+     };
+ }
+ 
++/// opencapt: inline boxes beside words stand among them; those alone on their
++/// line stay as `place_on_line` put them, and the room kept for them goes.
++fn settle_boxes(runs: &mut Vec<Run>, boxes: &mut [Textbox], floats: &mut [FloatingImage]) {
++    if boxes.iter().all(|tb| tb.slot.is_none()) {
++        return;
++    }
++    if runs.iter().any(|r| !r.vanish && !r.text.trim().is_empty()) {
++        for tb in boxes.iter_mut().filter(|tb| tb.slot.is_some()) {
++            tb.on_line = false;
++            tb.wrap_type = crate::model::WrapType::None;
++            tb.h_relative_from = crate::model::HRelativeFrom::Column;
++            tb.h_position = HorizontalPosition::Offset(0.0);
++            tb.v_relative_from = crate::model::VRelativeFrom::Paragraph;
++            tb.v_position = VerticalPosition::Offset(0.0);
++            tb.v_offset_pt = 0.0;
++        }
++        return;
++    }
++    boxes.iter_mut().for_each(|tb| tb.slot = None);
++    for at in (0..runs.len()).rev() {
++        if runs[at].inline_image.as_ref().is_some_and(|img| img.slot.is_some()) {
++            runs.remove(at);
++            for fi in floats.iter_mut().filter(|fi| fi.anchor_run > at) {
++                fi.anchor_run -= 1;
++            }
++        }
++    }
++}
++
+ /// Merge consecutive text runs with identical visual properties.
+ /// Both absent, or the same shared value.
+ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+@@ -1607,6 +1650,19 @@
          let bare_break = (run_node.tag_name().name() == "br").then_some(run_node);
          for child in bare_break.into_iter().chain(run_node.children()) {
              let child_ns = child.tag_name().namespace();
@@ -961,7 +1093,17 @@
              if child.has_tag_name((MC_NS_TOP, "AlternateContent")) {
                  let branch = super::xml::mc_selected_branch(child);
                  if let Some((branch, true)) = branch {
-@@ -1791,7 +1807,8 @@
+@@ -1625,7 +1681,8 @@
+                             smartart,
+                             connectors,
+                             pending_text,
+-                            drawing_line
++                            drawing_line,
++                            ctx
+                         );
+                     }
+                 } else if let Some((branch, false)) = branch {
+@@ -1791,7 +1848,8 @@
                              }
                              pending_text.extend(part.chars().map(|c| match c {
                                  '\n' => ' ',
@@ -971,7 +1113,27 @@
                                  c => c,
                              }));
                              if glue {
-@@ -2060,6 +2077,16 @@
+@@ -1923,7 +1981,8 @@
+                         smartart,
+                         connectors,
+                         pending_text,
+-                        drawing_line
++                        drawing_line,
++                        ctx
+                     );
+                 }
+                 "pict" if fields_visible(&field_stack) => {
+@@ -1938,7 +1997,8 @@
+                             smartart,
+                             connectors,
+                             pending_text,
+-                            drawing_line
++                            drawing_line,
++                            ctx
+                         );
+                     } else if let Some(hr) = parse_vml_horizontal_rule(child) {
+                         flush_pending(&mut pending_text, &mut runs);
+@@ -2060,6 +2120,17 @@
          .unwrap_or(false)
          || page_break_before_content;
  
@@ -985,9 +1147,20 @@
 +        crate::fonts::symbols::to_unicode(&mut run.text, &mut run.font_name);
 +        crate::fonts::symbols::narrow(&mut run.font_name, &mut run.text_scale);
 +    }
++    settle_boxes(&mut runs, &mut textboxes, &mut floating_images);
      drop_idle_soft_hyphens(&mut runs);
      ensure_nonempty_paragraph(&mut runs, ppr, para_style, ctx, has_page_break_before);
  
+--- a/src/docx/sections.rs
++++ b/src/docx/sections.rs
+@@ -317,6 +317,7 @@
+         line_unit: ctx.line_unit,
+         text_width: 0.0,
+         in_text_box: false,
++        boxes_flow: false,
+     };
+     parse_header_footer_xml(&xml_text, &mut hf_ctx)
+ }
 --- a/src/docx/styles.rs
 +++ b/src/docx/styles.rs
 @@ -387,6 +387,8 @@
@@ -2130,7 +2303,16 @@
  pub struct ChartText {
 --- a/src/model/drawing.rs
 +++ b/src/model/drawing.rs
-@@ -229,6 +229,8 @@
+@@ -26,6 +26,8 @@
+     pub id: usize,
+     /// Preview of an actual Office OLE object, not an ordinary or static VML picture.
+     pub is_ole_preview: bool,
++    /// opencapt: no picture but the room of the inline text box of that number.
++    pub slot: Option<usize>,
+     /// `wp:docPr/@descr`, which Word exports as the Figure's /Alt.
+     pub alt: Option<String>,
+     /// Marked decorative in Word (Office 2019+): an artifact, not a Figure.
+@@ -229,6 +231,8 @@
      pub preset: Option<String>,
      pub adjustments: Vec<(String, i64)>,
      pub custom: Option<CustomGeometry>,
@@ -2139,7 +2321,7 @@
  }
  
  impl Default for ShapeGeometry {
-@@ -237,6 +239,7 @@
+@@ -237,6 +241,7 @@
              preset: Some("rect".to_string()),
              adjustments: Vec::new(),
              custom: None,
@@ -2147,7 +2329,7 @@
          }
      }
  }
-@@ -435,6 +438,8 @@
+@@ -435,6 +440,8 @@
      pub stroke_color: [u8; 3],
      pub stroke_width: f32,
      pub connector_type: ConnectorType,
@@ -2156,7 +2338,7 @@
      pub head_end: LineEnd,
      pub tail_end: LineEnd,
      /// wp:anchor relativeHeight — stacking order among overlapping anchored
-@@ -485,6 +490,9 @@
+@@ -485,6 +492,9 @@
  
  #[derive(Default)]
  pub struct Textbox {
@@ -2166,7 +2348,16 @@
      pub paragraphs: Vec<Paragraph>,
      /// The tables of the box's story, each with the index of the paragraph
      /// it comes before.
-@@ -634,7 +642,7 @@
+@@ -546,6 +556,8 @@
+     /// the paragraph's left indent, and their offsets count from the line top
+     /// below the space before. Genuine anchored floats do neither.
+     pub on_line: bool,
++    /// opencapt: stands among the words, where the picture of this number does.
++    pub slot: Option<usize>,
+     /// Positioned `relativeFrom="line"`, kept as `VRelativeFrom::Paragraph`:
+     /// the offset counts from where the paragraph flowed, also when a band or
+     /// floating table pushed it down and its paragraph-relative drawings
+@@ -634,7 +646,7 @@
      pub fn text_turn_deg(&self) -> f32 {
          match self.text_direction {
              TextDirection::LrTb => 0.0,
@@ -2175,7 +2366,7 @@
              TextDirection::BtLr => 270.0,
          }
      }
-@@ -652,7 +660,7 @@
+@@ -652,7 +664,7 @@
          );
          match self.text_direction {
              TextDirection::LrTb => [l, r, t, b],
@@ -4265,7 +4456,18 @@
          ctx,
 --- a/src/pdf/layout.rs
 +++ b/src/pdf/layout.rs
-@@ -416,6 +416,9 @@
+@@ -347,6 +347,10 @@
+ type WordSpans = Box<[(u32, u32, u32)]>;
+ 
+ thread_local! {
++    /// opencapt: where the last lines drawn left room for inline boxes: their
++    /// numbers, and the left and top of the room.
++    pub(super) static SLOTS: std::cell::RefCell<Vec<(usize, f32, f32)>> =
++        const { std::cell::RefCell::new(Vec::new()) };
+     /// `split_words` by text while a document renders (`SplitCache`): a
+     /// paragraph's runs are split for the page prescan, the first-word fit
+     /// and every layout of its lines, and UAX #14 dominated those.
+@@ -416,6 +420,9 @@
          })
  }
  
@@ -4275,7 +4477,7 @@
  /// `split_preserving_spaces` without the cache.
  fn split_words(text: &str) -> Vec<(usize, &str)> {
      let mut result = Vec::new();
-@@ -471,7 +474,14 @@
+@@ -471,7 +478,14 @@
          let word_end = segment.len() - trailing_bytes;
  
          if word_start < word_end {
@@ -4291,7 +4493,31 @@
              pending_spaces = trailing_count;
          } else {
              // Segment is all spaces
-@@ -827,6 +837,8 @@
+@@ -512,6 +526,7 @@
+     pub(super) raise: f32,
+     pub(super) hyperlink_url: Option<String>,
+     pub(super) inline_image_name: Option<String>,
++    pub(super) inline_image_slot: Option<usize>,
+     pub(super) inline_image_height: f32,
+     /// Running-head wrapped pictures can reserve their effect/wrap extent
+     /// separately from the rotated visible image box.
+@@ -662,6 +677,7 @@
+             raise: 0.0,
+             hyperlink_url: None,
+             inline_image_name: None,
++            inline_image_slot: None,
+             inline_image_height: 0.0,
+             inline_image_extra_height: 0.0,
+             inline_image_stroke_color: None,
+@@ -814,6 +830,7 @@
+             strikethrough: run.strikethrough,
+             revised: run.revised,
+             inline_image_name: Some(pdf_name.to_string()),
++            inline_image_slot: img.slot,
+             inline_image_height: height,
+             inline_image_stroke_color: img.stroke_color,
+             inline_image_stroke_width: img.stroke_width,
+@@ -827,6 +844,8 @@
              inline_image_rotation_deg: img.rotation_deg,
              inline_image_alt: img.alt.clone(),
              inline_image_decorative: img.decorative,
@@ -4300,7 +4526,7 @@
              ..Self::blank(pdf_font, run.font_size, x_offset, width)
          }
      }
-@@ -1727,6 +1739,25 @@
+@@ -1727,6 +1746,25 @@
      Some(chunk.struck_like(run))
  }
  
@@ -4326,7 +4552,7 @@
  /// Record `width` of spaces from `run` and add it to `pending_w`, the space
  /// already waiting, zero when the spaces recorded before were placed.
  fn push_pending_space<'a>(
-@@ -2332,7 +2363,20 @@
+@@ -2332,7 +2370,20 @@
              ..r.clone()
          }));
          let bare: Vec<&Run> = out[start..].iter().collect();
@@ -4348,7 +4574,7 @@
          for run in &mut out[start..] {
              run.char_spacing = gap;
          }
-@@ -2375,12 +2419,23 @@
+@@ -2375,12 +2426,23 @@
      let effects = opts.effects.unwrap_or(&EMPTY_EFFECTS);
      let width = (width - cjk.line_reserve).max(1.0);
      if runs.iter().any(|r| r.is_tab) {
@@ -4372,7 +4598,7 @@
              opts.indent_right,
              opts.hanging,
              inline_images,
-@@ -2833,7 +2888,8 @@
+@@ -2833,7 +2895,8 @@
                  last_space_run = Some(run);
              }
              let space_rtl = last_space_run.is_some_and(|r| r.rtl);
@@ -4382,7 +4608,7 @@
              // current_chunks still holds what precedes this word on its line,
              // so a wrap below keeps the space at the end of the finished line.
              if std::mem::take(&mut pending_real_space) {
-@@ -3459,7 +3515,13 @@
+@@ -3459,7 +3522,13 @@
              // Bridge the underline across the space preceding this word when the
              // space's own run is underlined, so a continuously-underlined run
              // renders as one unbroken line rather than per-word segments.
@@ -4397,7 +4623,7 @@
                  current_chunks.extend(space_underline(
                      last_space_run,
                      entry,
-@@ -3936,6 +3998,8 @@
+@@ -3936,6 +4005,8 @@
      tab_stops: &[TabStop],
      indent_left: f32,
      max_width: f32,
@@ -4406,7 +4632,7 @@
      indent_right: f32,
      first_line_hanging: f32,
      inline_image_names: &HashMap<usize, String>,
-@@ -4006,15 +4070,12 @@
+@@ -4006,15 +4077,12 @@
      let mut prev_last_char: Option<char> = None;
      // Where the word the next glued run would continue starts in `all_chunks`.
      let mut glued_from: Option<usize> = None;
@@ -4426,7 +4652,7 @@
          let line_indent = if is_first_line {
              indent_left - first_line_hanging
          } else {
-@@ -4100,6 +4161,7 @@
+@@ -4100,6 +4168,7 @@
                  current_x,
              );
              let mut resolved_leader = stop.leader;
@@ -4434,7 +4660,7 @@
  
              // Explicit tab stops may legitimately target positions beyond the
              // paragraph's right indent — TOC entries are a common case where a
-@@ -4161,6 +4223,7 @@
+@@ -4161,6 +4230,7 @@
                      underline_line_end(line, cjk, &pending_spaces, text_end, pending_space_w);
                  }
                  soft = None;
@@ -4442,7 +4668,7 @@
                  tab_wrapped_line = true;
                  line_reach = 0.0;
                  current_x = 0.0;
-@@ -4181,6 +4244,16 @@
+@@ -4181,6 +4251,16 @@
                  prev_alignment = Some(stop.alignment);
              }
              drop_soft_hyphen(&mut all_chunks, soft);
@@ -4459,7 +4685,7 @@
              pending_space_w = 0.0;
              if stop.alignment != TabAlignment::Left {
                  line_reach = line_reach.max(effective_tab_target);
-@@ -4210,7 +4283,7 @@
+@@ -4210,7 +4290,7 @@
              // chunk so the underline decoration pass picks it up.
              if let Some(tab_run) = tab_run_before
                  && tab_run.underline
@@ -4468,7 +4694,7 @@
              {
                  // A tab alone on its line, only tabs and spaces up to
                  // its break or mark, underlines at its own size, not
-@@ -4244,8 +4317,8 @@
+@@ -4244,8 +4324,8 @@
                      tab_run.underline_color.or(tab_run.color),
                      tab_run.underline_style,
                      tab_run.border.clone(),
@@ -4479,7 +4705,7 @@
                  ));
              }
  
-@@ -4341,8 +4414,13 @@
+@@ -4341,8 +4421,13 @@
                      // examples: a 420pt picture wraps after plain text with or
                      // without an earlier tab in a 468pt column).
                      let img_w = img.layout_size().0;
@@ -4494,7 +4720,7 @@
                      {
                          wrap_tabbed_line(
                              &mut result_lines,
-@@ -4449,7 +4527,13 @@
+@@ -4449,7 +4534,13 @@
                      if !auto_gap {
                          mark_space_after(&mut all_chunks);
                      }
@@ -4509,7 +4735,7 @@
                          all_chunks.extend(space_underline(
                              pending_spaces.last().map(|s| s.run),
                              entry,
-@@ -4474,7 +4558,7 @@
+@@ -4474,7 +4565,7 @@
                      && !prev_last_char
                          .zip(shown.chars().next())
                          .is_some_and(|(a, b)| breaks_between(a, b));
@@ -4518,7 +4744,7 @@
                  let word_x = current_x - soft.unwrap_or(0.0);
                  let limit = cur_line_max.max(line_reach);
                  let may_wrap = !all_chunks.is_empty() && !is_continuation;
-@@ -5610,7 +5694,7 @@
+@@ -5610,7 +5701,7 @@
              &fonts,
              &stops,
              0.0,
@@ -4527,7 +4753,7 @@
              0.0,
              0.0,
              &HashMap::new(),
-@@ -5661,7 +5745,7 @@
+@@ -5661,7 +5752,7 @@
              &fonts,
              &stops,
              0.0,
@@ -4536,7 +4762,7 @@
              0.0,
              0.0,
              &HashMap::new(),
-@@ -5718,7 +5802,7 @@
+@@ -5718,7 +5809,7 @@
              &fonts,
              &stops,
              0.0,
@@ -4545,7 +4771,7 @@
              0.0,
              0.0,
              &HashMap::new(),
-@@ -5765,7 +5849,7 @@
+@@ -5765,7 +5856,7 @@
                  &fonts,
                  &stops,
                  0.0,
@@ -4554,7 +4780,7 @@
                  0.0,
                  0.0,
                  &HashMap::new(),
-@@ -5806,7 +5890,7 @@
+@@ -5806,7 +5897,7 @@
              &fonts,
              &[],
              0.0,
@@ -4563,7 +4789,7 @@
              0.0,
              0.0,
              &HashMap::new(),
-@@ -5852,7 +5936,7 @@
+@@ -5852,7 +5943,7 @@
                  &fonts,
                  stops,
                  0.0,
@@ -4586,6 +4812,19 @@
                          (chunk_abs_x(chunk_idx + 1, next) - x).max(chunk.width)
                      })
                  } else {
+@@ -2348,7 +2351,11 @@
+         // out: Word draws pictures off the text's grid and unstretched (Word for
+         // Mac probes: 1-45pt pictures down an A4 page).
+         for (chunk_idx, chunk) in line.chunks.iter().enumerate() {
+-            if let Some(ref img_name) = chunk.inline_image_name {
++            if let Some(slot) = chunk.inline_image_slot {
++                let top = raw_y + chunk.y_offset + chunk.inline_image_height;
++                let at = (slot, chunk_abs_x(chunk_idx, chunk), top);
++                super::layout::SLOTS.with_borrow_mut(|s| s.push(at));
++            } else if let Some(ref img_name) = chunk.inline_image_name {
+                 if let Some(lt) = link_tags.as_mut() {
+                     lt.begin_picture(
+                         content,
 --- a/src/pdf/line_sizing.rs
 +++ b/src/pdf/line_sizing.rs
 @@ -51,7 +51,7 @@
@@ -4782,7 +5021,7 @@
  #[allow(clippy::too_many_arguments)]
  fn render_para_textbox(
      tb: &crate::model::Textbox,
-@@ -153,7 +177,12 @@
+@@ -153,7 +177,30 @@
      ctx: &RenderContext,
      pb: &mut PageBuilder,
  ) {
@@ -4793,10 +5032,37 @@
 +        } else {
 +            0.0
 +        };
++    if tb.slot.is_some() {
++        return; // drawn with the words around it
++    }
++    let top = anchor.drawing_top(tb.on_line, tb.v_from_line);
++    draw_textbox(tb, sp, tb_x, col_w, text_width, top, ctx, pb);
++}
++
++#[allow(clippy::too_many_arguments)]
++fn draw_textbox(
++    tb: &crate::model::Textbox,
++    sp: &SectionProperties,
++    tb_x: f32,
++    col_w: f32,
++    text_width: f32,
++    top: f32,
++    ctx: &RenderContext,
++    pb: &mut PageBuilder,
++) {
      let page = pb.all_contents.len();
      // Each box renders into its own buffer; flush_page paints these behind or
      // above the page's text layer sorted by relativeHeight (Word's z-order for
-@@ -605,7 +634,17 @@
+@@ -165,7 +212,7 @@
+         tb_x,
+         col_w,
+         text_width,
+-        anchor.drawing_top(tb.on_line, tb.v_from_line),
++        top,
+         &mut shape_content,
+         &mut pb.gradient_specs,
+         ctx,
+@@ -605,7 +652,17 @@
      // it draws the picture there rather than where it now flows.
      // (anchor paragraph top, the zone's real top edge) once installed.
      let mut lookahead: Option<(f32, f32, usize)> = None;
@@ -4815,7 +5081,19 @@
          // The anchor paragraph may carry text of its own (case41 p6, annotation
          // #240): the anchor is its top either way. It may also sit up to three
          // paragraphs ahead: Word places the float from the paragraphs between
-@@ -2047,7 +2086,10 @@
+@@ -1342,6 +1399,11 @@
+                 line_grid: grid,
+             },
+         );
++        for (slot, left, top) in layout::SLOTS.take() {
++            for tb in para.textboxes.iter().filter(|tb| tb.slot == Some(slot)) {
++                draw_textbox(tb, sp, left, col_w, text_width, top, ctx, pb);
++            }
++        }
+     };
+     let mut planned_gaps = step_lines_below_floats(
+         &mut lines,
+@@ -2047,7 +2109,10 @@
      // A frame in the flow never splits: `FlowFrame` has placed it, and it
      // runs past the bottom if it must (Word example, fixture
      // frame-moves-shared-tall: the next block opens the next page).
@@ -4827,7 +5105,7 @@
      let mut moved = false;
      while !in_flow_frame
          && (!at_page_top || lines.len() > 1)
-@@ -2127,6 +2169,10 @@
+@@ -2127,6 +2192,10 @@
          }
  
          let text_would_split = lines_h > available;
@@ -4838,7 +5116,7 @@
          if para.widow_control {
              // Ensure at least 2 lines remain on next page (orphan prevention)
              if lines_that_fit > 0 && lines.len().saturating_sub(lines_that_fit) < 2 {
-@@ -2142,11 +2188,13 @@
+@@ -2142,11 +2211,13 @@
                  .floating_images
                  .iter()
                  .any(|fi| leading_full_width_picture(fi, sp, col_x, col_w, text_width));
@@ -4854,7 +5132,7 @@
          if lines_that_fit >= min_split_lines && lines_that_fit < lines.len() {
              let first_part = &lines[..lines_that_fit];
              state.pb.slot_top -= inter_gap;
-@@ -2280,6 +2328,7 @@
+@@ -2280,6 +2351,7 @@
                      col_x,
                      col_w,
                      text_width,
@@ -4862,7 +5140,7 @@
                      split_anchor,
                      &mut state.pb.behind_shapes,
                      &mut state.pb.deferred_shapes,
-@@ -2476,6 +2525,7 @@
+@@ -2476,6 +2548,7 @@
                          rest_col_x,
                          rest_col_w,
                          text_width,
@@ -4870,7 +5148,7 @@
                          anchor,
                          &mut state.pb.behind_shapes,
                          &mut state.pb.deferred_shapes,
-@@ -2920,6 +2970,7 @@
+@@ -2920,6 +2993,7 @@
          col_x,
          col_w,
          text_width,
@@ -4878,7 +5156,7 @@
          anchor,
          &mut state.pb.behind_shapes,
          &mut state.pb.deferred_shapes,
-@@ -3070,6 +3121,7 @@
+@@ -3070,6 +3144,7 @@
                  |(_, top)| top,
              );
          let (x, y) = positioning::connector_top_left(conn, sp, col_x, col_w, text_width, top);

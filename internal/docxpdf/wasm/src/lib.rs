@@ -6,6 +6,7 @@ thread_local! {
     static OPTIONS: RefCell<ConvertOptions> =
         RefCell::new(ConvertOptions::new().resample_pictures(false).compression(Compression::Fast));
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static MISSING: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[link(wasm_import_module = "go")]
@@ -41,11 +42,21 @@ unsafe extern "C" fn font(at: *mut u8, len: usize) {
 unsafe extern "C" fn docx(at: *mut u8, len: usize) -> u32 {
     let data = unsafe { take(at, len) };
     let (ok, out) = match OPTIONS.with_borrow(|o| convert(&data, o)) {
-        Ok(done) => (1, done.pdf),
+        Ok(done) => {
+            let names = done.missing_fonts.iter().map(|f| f.name.replace('\n', " "));
+            MISSING.set(names.collect::<Vec<_>>().join("\n").into_bytes());
+            (1, done.pdf)
+        }
         Err(err) => (0, err.to_string().into_bytes()),
     };
     OUT.set(out);
     ok
+}
+
+/// Puts the names of the fonts the last document lacked into `out`, one a line.
+#[unsafe(no_mangle)]
+extern "C" fn missing() {
+    OUT.set(MISSING.take());
 }
 
 #[unsafe(no_mangle)]

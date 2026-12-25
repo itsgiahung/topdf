@@ -114,7 +114,7 @@ Installed fonts are used. Where Office's fonts are missing, built-in stand-ins w
 ## When a file comes out wrong
 
 1. Compare with what Office shows, not with another converter.
-2. If lines break elsewhere, install the fonts the document names.
+2. If lines break elsewhere, install the fonts that `topdf` names on standard error, or in Go `Options.MissingFont`. It names only those without a stand-in of the same widths.
 3. Open an issue with the file, or a small one with the same fault, without private text, and a picture of the right result. State the version (`topdf --version`).
 
 What is known to be missing is listed in the [README](../README.md#limits-and-details).

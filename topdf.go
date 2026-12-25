@@ -65,6 +65,10 @@ type Options struct {
 	// SkipBlank leaves out the pages of a sheet that have nothing on them.
 	// Excel prints those that stand before one that has.
 	SkipBlank bool
+	// MissingFont, if set, is told each font that the file asks for and the
+	// computer lacks, when no stand-in has the same letter widths: lines may
+	// then break elsewhere than in Office. It is called before Convert returns.
+	MissingFont func(name string)
 }
 
 // Convert is like the function Convert, with these options.
@@ -73,7 +77,11 @@ func (o Options) Convert(ctx context.Context, file []byte) ([]byte, error) {
 	if err != nil {
 		return nil, wrap(err)
 	}
-	pdf, err := docxpdf.Convert(ctx, docx...)
+	missing := o.MissingFont
+	if missing == nil {
+		missing = func(string) {}
+	}
+	pdf, err := docxpdf.Report(ctx, missing, docx...)
 	if err != nil {
 		return nil, wrap(err)
 	}

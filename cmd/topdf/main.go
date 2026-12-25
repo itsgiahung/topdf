@@ -139,7 +139,11 @@ func run(from, to string) error {
 	if err != nil {
 		return err
 	}
-	pdf, err := options.Convert(ctx, file)
+	o := options
+	o.MissingFont = func(name string) {
+		fmt.Fprintf(os.Stderr, "%s: font %q is not installed, lines may break elsewhere\n", from, name)
+	}
+	pdf, err := o.Convert(ctx, file)
 	if err != nil {
 		return err
 	}

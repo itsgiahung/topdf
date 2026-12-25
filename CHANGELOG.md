@@ -1,5 +1,10 @@
 # Changes
 
+## v0.2.2 - 2026-12-25
+
+- Word: a text box in the line of text takes its own room there, instead of covering the words beside it.
+- Fonts that are missing are named, when no stand-in has the same letter widths: `topdf` writes them to standard error, `Options{MissingFont: ...}` in Go calls a function.
+
 ## v0.2.1 - 2026-12-25
 
 - `topdf -skip-blank`, or `Options{SkipBlank: true}` in Go, leaves out the blank pages that Excel prints between others.

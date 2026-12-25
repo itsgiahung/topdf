@@ -526,3 +526,39 @@ func TestPictureUpsideDown(t *testing.T) {
 		t.Errorf("the triangle does not stand in the lower left corner:\n%s", got)
 	}
 }
+
+// Only a font whose letters are of unknown width is reported, once.
+func TestReport(t *testing.T) {
+	var d ooxml.Docx
+	for _, font := range []string{"Arial", "Verdana", "No Such Font", "no such font"} {
+		for _, look := range []string{"", "<w:b/>"} {
+			d.Body.WriteString(`<w:p><w:r><w:rPr><w:rFonts w:ascii="` + font + `" w:hAnsi="` + font + `"/>` + look + `</w:rPr><w:t>text</w:t></w:r></w:p>`)
+		}
+	}
+	docx, err := d.Bytes(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing []string
+	if _, err := Report(context.Background(), func(font string) { missing = append(missing, font) }, docx, docx); err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 1 || !strings.EqualFold(missing[0], "No Such Font") {
+		t.Errorf("missing: %q", missing)
+	}
+}
+
+// A text box in the line stands after the words before it, not on them.
+func TestBoxAmongWords(t *testing.T) {
+	left := func(words string) string {
+		page := drawn(t, `<w:p><w:r><w:t xml:space="preserve">`+words+`</w:t></w:r><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="900000" cy="450000"/><wp:docPr id="1" name=""/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="450000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`)
+		m := regexp.MustCompile(`1 0 0 rg\s+([\d.]+) `).FindStringSubmatch(page)
+		if m == nil {
+			t.Fatalf("no red box in\n%s", page)
+		}
+		return m[1]
+	}
+	if none, some := left(""), left("words before it "); none == some {
+		t.Errorf("the box starts at %s with and without words before it", some)
+	}
+}

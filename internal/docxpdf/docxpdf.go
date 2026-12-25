@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -148,33 +149,58 @@ func tick(ctx context.Context) {
 // Convert gives the PDF of a .docx file, or of several that follow one another:
 // one alone would need too much memory where there are very many table cells.
 func Convert(ctx context.Context, docx ...[]byte) ([]byte, error) {
+	return Report(ctx, func(string) {}, docx...)
+}
+
+// Report is Convert that also names each font a file asks for when neither it
+// nor one of the same widths is there.
+func Report(ctx context.Context, missing func(font string), docx ...[]byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxTime)
 	defer cancel()
 	var out [][]byte
+	told := map[string]bool{}
 	for _, part := range docx {
-		pdf, err := convert(ctx, part)
+		pdf, lacks, err := convert(ctx, part)
 		if err != nil {
 			return nil, err
+		}
+		for _, font := range lacks {
+			if family := strings.ToLower(font); !told[family] && !fits(family) {
+				told[family] = true
+				missing(font)
+			}
 		}
 		out = append(out, pdf)
 	}
 	return join(out)
 }
 
-func convert(ctx context.Context, docx []byte) (pdf []byte, err error) {
+// fits tells whether text in a font takes the room it should: the font is here,
+// or one with letters as wide.
+func fits(family string) bool {
+	switch family {
+	case "times new roman", "arial", "calibri", "courier new", "cambria":
+		return true
+	}
+	f := face{family: family}
+	_, known := widths()[f]
+	return known || index()[f] != ""
+}
+
+func convert(ctx context.Context, docx []byte) (pdf []byte, missing []string, err error) {
 	defer func() {
 		if r := recover(); r != nil { // wazero does so when there is no memory to start with
-			pdf, err = nil, fmt.Errorf("docxide: %v", r)
+			pdf, missing, err = nil, nil, fmt.Errorf("docxide: %v", r)
 		}
 	}()
 	p, err := load()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx = experimental.WithMemoryAllocator(ctx, experimental.MemoryAllocatorFunc(allocate))
 	m, err := p.runtime.InstantiateModule(ctx, p.module, wazero.NewModuleConfig().WithName(""))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer m.Close(context.WithoutCancel(ctx))
 
@@ -207,12 +233,17 @@ func convert(ctx context.Context, docx []byte) (pdf []byte, err error) {
 		err = errors.New(string(out))
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("docxide: %.200s", err)
+		return nil, nil, fmt.Errorf("docxide: %.200s", err)
 	}
-	return bytes.Clone(out), nil // the memory goes away with the module
+	pdf = bytes.Clone(out) // the memory goes away with the module
+	call("missing")
+	if names, ok := m.Memory().Read(call("out"), call("out_len")); ok && err == nil && len(names) > 0 {
+		missing = strings.Split(string(names), "\n")
+	}
+	return pdf, missing, nil
 }
 
 // builtIn are as wide as Times New Roman, Arial, Calibri and Courier New. They
